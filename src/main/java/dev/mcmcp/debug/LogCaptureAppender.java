@@ -203,82 +203,116 @@ public final class LogCaptureAppender extends AbstractAppender {
         Long expectedEpoch = QueryHelper.resolveNullableLongAlias(args, "expectedEpoch", "expected_epoch");
         int safeLimit = QueryHelper.resolveMaxItems(args, 100, 2000);
         boolean includeErrorsOnly = QueryHelper.resolveBoolAlias(args, false, "errorsOnly", "errors_only");
-        boolean hasCursor = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (args.has("cursor") && !args.get("cursor").isJsonNull()));
+        String rawCursor = QueryHelper.resolveStringAlias(args, "", "cursor");
+        QueryHelper.WatermarkCursor watermark = QueryHelper.parseWatermarkCursor(rawCursor);
+        boolean hasOffset = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (!rawCursor.isEmpty() && watermark == null));
         int offset = QueryHelper.resolveOffset(args);
         boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
         List<String> fields = QueryHelper.parseStringList(args, "fields");
-        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasCursor, includeErrorsOnly, expectedEpoch, compact, fields);
+        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasOffset, watermark, includeErrorsOnly, expectedEpoch, compact, fields);
     }
 
     public JsonObject query(String minLevel, String loggerFilter, String regexFilter, long sinceId, int limit, boolean includeErrorsOnly, Long expectedEpoch) {
-        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 100 : limit, 2000)), 0, false, includeErrorsOnly, expectedEpoch, false, List.of());
+        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 100 : limit, 2000)), 0, false, null, includeErrorsOnly, expectedEpoch, false, List.of());
     }
 
-    private JsonObject queryInternal(String minLevel, String loggerFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasCursor, boolean includeErrorsOnly, Long expectedEpoch, boolean compact, List<String> fields) {
+    private JsonObject queryInternal(String minLevel, String loggerFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasOffset, QueryHelper.WatermarkCursor watermark, boolean includeErrorsOnly, Long expectedEpoch, boolean compact, List<String> fields) {
         int minRank = levelRank(includeErrorsOnly ? "WARN" : minLevel);
         String loggerLower = (loggerFilter == null || loggerFilter.isBlank()) ? null : loggerFilter.toLowerCase(Locale.ROOT);
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
         JsonArray items = new JsonArray();
         int totalMatched;
-        int endIdx = 0;
         long totalRec;
         Long firstTs = null;
         Long lastTs = null;
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
+        List<LogEntry> snapshot;
         synchronized (buffer) {
             snap = snapshotLocked();
             totalRec = totalRecorded;
-            gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            List<LogEntry> allMatched = new ArrayList<>();
-            for (LogEntry e : buffer) {
-                if (e.id() <= sinceId) continue;
-                if (sinceTs > 0L && e.timestampMs() < sinceTs) continue;
-                if (levelRank(e.level()) < minRank) continue;
-                String formattedLogger = symbolResolver != null ? symbolResolver.formatClassName(e.logger()) : e.logger();
-                if (loggerLower != null && !e.logger().toLowerCase(Locale.ROOT).contains(loggerLower)
-                        && !formattedLogger.toLowerCase(Locale.ROOT).contains(loggerLower)) continue;
-                if (pattern != null) {
-                    boolean hit = pattern.matcher(e.message()).find()
-                            || (e.throwable() != null && pattern.matcher(e.throwable()).find());
-                    if (!hit) continue;
-                }
-                allMatched.add(e);
+            long gapSinceId = (watermark != null && watermark.direction() == 'a') ? watermark.id() : sinceId;
+            Long gapEpoch = watermark != null ? Long.valueOf(watermark.epoch()) : expectedEpoch;
+            gap = BufferIntegrity.evaluateGap(snap, gapSinceId, gapEpoch);
+            snapshot = new ArrayList<>(buffer);
+        }
+        List<LogEntry> allMatched = new ArrayList<>();
+        for (LogEntry e : snapshot) {
+            if (e.id() <= sinceId) continue;
+            if (sinceTs > 0L && e.timestampMs() < sinceTs) continue;
+            if (watermark != null) {
+                if (watermark.direction() == 'b' && e.id() >= watermark.id()) continue;
+                if (watermark.direction() == 'a' && e.id() <= watermark.id()) continue;
             }
-            totalMatched = allMatched.size();
-            int startIdx = hasCursor ? Math.min(offset, totalMatched) : Math.max(0, totalMatched - safeLimit);
+            if (levelRank(e.level()) < minRank) continue;
+            String formattedLogger = symbolResolver != null ? symbolResolver.formatClassName(e.logger()) : e.logger();
+            if (loggerLower != null && !e.logger().toLowerCase(Locale.ROOT).contains(loggerLower)
+                    && !formattedLogger.toLowerCase(Locale.ROOT).contains(loggerLower)) continue;
+            if (pattern != null) {
+                boolean hit = pattern.matcher(e.message()).find()
+                        || (e.throwable() != null && pattern.matcher(e.throwable()).find());
+                if (!hit) continue;
+            }
+            allMatched.add(e);
+        }
+        totalMatched = allMatched.size();
+        int startIdx;
+        int endIdx;
+        if (watermark != null && watermark.direction() == 'a') {
+            startIdx = 0;
+            endIdx = Math.min(totalMatched, safeLimit);
+        } else if (hasOffset) {
+            startIdx = Math.min(offset, totalMatched);
             endIdx = Math.min(totalMatched, startIdx + safeLimit);
-            for (int i = startIdx; i < endIdx; i++) {
-                LogEntry e = allMatched.get(i);
-                if (firstTs == null) firstTs = e.timestampMs();
-                lastTs = e.timestampMs();
-                if (compact) {
-                    JsonObject obj = new JsonObject();
-                    obj.addProperty("id", e.id());
-                    obj.addProperty("timestampMs", e.timestampMs());
-                    obj.addProperty("level", e.level());
-                    obj.addProperty("message", e.message().length() > 160 ? e.message().substring(0, 160) + "..." : e.message());
-                    items.add(obj);
-                } else {
-                    JsonObject obj = e.toJson();
-                    if (symbolResolver != null && e.logger() != null && !e.logger().isEmpty()) {
-                        obj.addProperty("logger", symbolResolver.formatClassName(e.logger()));
-                    }
-                    items.add(obj);
+        } else {
+            startIdx = Math.max(0, totalMatched - safeLimit);
+            endIdx = totalMatched;
+        }
+        Long firstReturnedId = null;
+        Long lastReturnedId = null;
+        for (int i = startIdx; i < endIdx; i++) {
+            LogEntry e = allMatched.get(i);
+            if (firstTs == null) firstTs = e.timestampMs();
+            lastTs = e.timestampMs();
+            if (firstReturnedId == null) firstReturnedId = e.id();
+            lastReturnedId = e.id();
+            if (compact) {
+                JsonObject obj = new JsonObject();
+                obj.addProperty("id", e.id());
+                obj.addProperty("timestampMs", e.timestampMs());
+                obj.addProperty("level", e.level());
+                obj.addProperty("message", e.message().length() > 160 ? e.message().substring(0, 160) + "..." : e.message());
+                items.add(obj);
+            } else {
+                JsonObject obj = e.toJson();
+                if (symbolResolver != null && e.logger() != null && !e.logger().isEmpty()) {
+                    obj.addProperty("logger", symbolResolver.formatClassName(e.logger()));
                 }
+                items.add(obj);
             }
         }
         if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
-        boolean truncated = hasCursor ? (endIdx < totalMatched) : (totalMatched > safeLimit || snap.evictedCount() > 0L);
-        String nextCursor = (hasCursor && endIdx < totalMatched)
-                ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
-                : (totalMatched > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
+        boolean hasOlder = startIdx > 0;
+        boolean hasNewer = endIdx < totalMatched;
+        boolean truncated = hasOlder || hasNewer || (watermark == null && !hasOffset && snap.evictedCount() > 0L);
+        String nextCursor = (hasOlder && firstReturnedId != null)
+                ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'b', firstReturnedId)
+                : (hasNewer && lastReturnedId != null ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId) : null);
+        String prevCursor = (lastReturnedId != null)
+                ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId)
+                : null;
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
+        res.addProperty("cursor_mode", "id_watermark");
         res.addProperty("source", "live");
         res.addProperty("attached", attached);
         BufferIntegrity.attachMetadata(res, snap, gap);
+        if (gap.bufferGap()) {
+            res.addProperty("gap_detected", true);
+            if (gap.gapReason() != null) res.addProperty("gap_reason", gap.gapReason());
+        }
         QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
+        if (prevCursor != null) res.addProperty("prev_cursor", prevCursor);
         res.addProperty("matched", totalMatched);
         res.addProperty("returned", items.size());
         res.add("entries", items);

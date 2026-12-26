@@ -150,6 +150,10 @@ public final class JsonUtil {
         return p;
     }
 
+    public static JsonObject stringArrayProp(String description) {
+        return arrayProp(description, prop("string", "String item"));
+    }
+
     public static JsonObject ok(String message) {
         JsonObject o = new JsonObject();
         o.addProperty("ok", true);

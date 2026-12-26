@@ -54,8 +54,14 @@ public final class VisualOverlayRenderer {
     private final IntSupplier activeScriptCountSupplier;
     private volatile boolean perfHudEnabled = false;
     private volatile float lastYawSample = Float.NaN;
-    private volatile long lastYawSampleMs = 0L;
+    private volatile float lastPitchSample = Float.NaN;
+    private volatile long lastSampleNs = 0L;
     private volatile float lastYawVel = 0f;
+    private volatile float lastPitchVel = 0f;
+    private volatile double lastFrameMs = 0.0;
+    private final double[] frameTimesMs = new double[120];
+    private int frameTimeIdx = 0;
+    private int frameTimeCount = 0;
 
     public VisualOverlayRenderer(McpConfig config, SafetyGuard safetyGuard, IntSupplier activeScriptCountSupplier) {
         this.config = config;
@@ -114,8 +120,8 @@ public final class VisualOverlayRenderer {
         };
         if (type == null) {
             return JsonUtil.error(
-                    "Invalid overlay kind '" + rawKind + "'. Valid values: box, line, arrow, point, text3d, hud.",
-                    "Pass kind='hud' for 2D HUD text lines or one of box/line/arrow/point/text3d for 3D world gizmos."
+                    "Invalid overlay kind '" + rawKind + "'. Valid values: box, line, arrow, point, text3d, crosshair_line, entity_box, perf_hud, hud.",
+                    "Pass kind='hud' or 'perf_hud' for 2D HUD overlays, or box/line/arrow/point/text3d/crosshair_line/entity_box for 3D gizmos."
             );
         }
 
@@ -246,14 +252,35 @@ public final class VisualOverlayRenderer {
 
         int y = 20;
         if (perfHudEnabled && mc.player != null) {
-            long nowMs = System.currentTimeMillis();
+            long nowNs = System.nanoTime();
             float yaw = mc.player.getYRot();
-            if (!Float.isNaN(lastYawSample) && nowMs > lastYawSampleMs) {
-                lastYawVel = net.minecraft.util.Mth.wrapDegrees(yaw - lastYawSample) * (1000f / (nowMs - lastYawSampleMs));
+            float pitch = mc.player.getXRot();
+            if (lastSampleNs > 0L && nowNs > lastSampleNs) {
+                double dtMs = (nowNs - lastSampleNs) / 1_000_000.0;
+                if (dtMs > 0.01 && dtMs < 5000.0) {
+                    lastFrameMs = dtMs;
+                    frameTimesMs[frameTimeIdx] = dtMs;
+                    frameTimeIdx = (frameTimeIdx + 1) % frameTimesMs.length;
+                    if (frameTimeCount < frameTimesMs.length) frameTimeCount++;
+                    double invSec = 1000.0 / dtMs;
+                    if (!Float.isNaN(lastYawSample)) {
+                        lastYawVel = (float) (net.minecraft.util.Mth.wrapDegrees(yaw - lastYawSample) * invSec);
+                    }
+                    if (!Float.isNaN(lastPitchSample)) {
+                        lastPitchVel = (float) ((pitch - lastPitchSample) * invSec);
+                    }
+                }
             }
             lastYawSample = yaw;
-            lastYawSampleMs = nowMs;
-            String perf = String.format(java.util.Locale.ROOT, "FPS:%d yaw_vel:%.1f/s", mc.getFps(), lastYawVel);
+            lastPitchSample = pitch;
+            lastSampleNs = nowNs;
+            double onePctLowFps = computeOnePercentLowFps(mc.getFps());
+            int entities = mc.level != null ? mc.level.getEntityCount() : 0;
+            int scripts = activeScriptCountSupplier != null ? activeScriptCountSupplier.getAsInt() : 0;
+            String guardState = safetyGuard == null ? "" : (safetyGuard.isKillSwitchActive() ? " KILL" : (safetyGuard.isLeaseActive() ? " LEASE" : ""));
+            String perf = String.format(java.util.Locale.ROOT,
+                    "FPS:%d 1%%:%.0f %.1fms yaw:%.0f/s pit:%.0f/s ent:%d scr:%d%s",
+                    mc.getFps(), onePctLowFps, lastFrameMs, lastYawVel, lastPitchVel, entities, scripts, guardState);
             int pw = mc.font.width(perf);
             graphics.fill(4, y - 2, 4 + pw + 8, y + 10, 0x880B0F17);
             graphics.drawString(mc.font, perf, 8, y, 0xFF00E5FF, true);
@@ -267,6 +294,16 @@ public final class VisualOverlayRenderer {
             graphics.drawString(mc.font, h.text(), 8, y, h.argbColor(), true);
             y += 12;
         }
+    }
+
+    private double computeOnePercentLowFps(int fallbackFps) {
+        if (frameTimeCount == 0) return fallbackFps;
+        double[] copy = new double[frameTimeCount];
+        System.arraycopy(frameTimesMs, 0, copy, 0, frameTimeCount);
+        java.util.Arrays.sort(copy);
+        int idx = Math.min(copy.length - 1, (int) Math.floor(copy.length * 0.99));
+        double p99Ms = copy[idx];
+        return p99Ms > 0.01 ? 1000.0 / p99Ms : fallbackFps;
     }
 
     public static int parseColor(String hex, int fallback) {

@@ -1,8 +1,16 @@
 package dev.mcmcp.core;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -15,8 +23,31 @@ public final class TextNormalizer {
     private static final Pattern MULTI_WS = Pattern.compile("\\s{2,}");
 
     private static final Map<Character, Character> SMALL_CAPS_MAP = buildSmallCapsMap();
+    private static final Map<Integer, String> CUSTOM_GLYPH_MAP = new ConcurrentHashMap<>();
 
     private TextNormalizer() {}
+
+    /**
+     * Loads custom PUA/RPG font glyph mappings from a JSON object file (e.g. config/mcmcp_glyphs.json).
+     */
+    public static int loadCustomGlyphs(Path path) {
+        CUSTOM_GLYPH_MAP.clear();
+        if (path == null || !Files.isRegularFile(path)) return 0;
+        try {
+            String raw = Files.readString(path, StandardCharsets.UTF_8);
+            JsonElement parsed = JsonParser.parseString(raw);
+            if (!parsed.isJsonObject()) return 0;
+            JsonObject obj = parsed.getAsJsonObject();
+            for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
+                if (e.getKey() == null || e.getKey().isEmpty() || !e.getValue().isJsonPrimitive()) continue;
+                int cp = e.getKey().codePointAt(0);
+                CUSTOM_GLYPH_MAP.put(cp, e.getValue().getAsString());
+            }
+            return CUSTOM_GLYPH_MAP.size();
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
 
     private static Map<Character, Character> buildSmallCapsMap() {
         Map<Character, Character> m = new HashMap<>();
@@ -77,6 +108,13 @@ public final class TextNormalizer {
             if (cp == '\uFE0F' || cp == '\u200C' || cp == '\u200D') {
                 continue;
             }
+            if (!CUSTOM_GLYPH_MAP.isEmpty()) {
+                String custom = CUSTOM_GLYPH_MAP.get(cp);
+                if (custom != null) {
+                    sb.append(custom);
+                    continue;
+                }
+            }
             if (cp <= 0xFFFF) {
                 char c = (char) cp;
                 Character mapped = SMALL_CAPS_MAP.get(c);
@@ -91,6 +129,11 @@ public final class TextNormalizer {
                 int supDigit = mapSuperscriptDigit(c);
                 if (supDigit >= 0) {
                     sb.append((char) ('0' + supDigit));
+                    continue;
+                }
+                char subOrCircled = mapSubscriptOrCircled(c);
+                if (subOrCircled != 0) {
+                    sb.append(subOrCircled);
                     continue;
                 }
             } else {
@@ -119,6 +162,23 @@ public final class TextNormalizer {
             case '\u2079' -> 9;
             default -> -1;
         };
+    }
+
+    private static char mapSubscriptOrCircled(char c) {
+        if (c >= '\u2080' && c <= '\u2089') {
+            return (char) ('0' + (c - '\u2080'));
+        }
+        if (c == '\u24EA') return '0';
+        if (c >= '\u2460' && c <= '\u2468') {
+            return (char) ('1' + (c - '\u2460'));
+        }
+        if (c >= '\u24B6' && c <= '\u24CF') {
+            return (char) ('a' + (c - '\u24B6'));
+        }
+        if (c >= '\u24D0' && c <= '\u24E9') {
+            return (char) ('a' + (c - '\u24D0'));
+        }
+        return 0;
     }
 
     private static char mapMathAlphanumeric(int cp) {

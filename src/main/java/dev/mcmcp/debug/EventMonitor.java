@@ -252,18 +252,20 @@ public final class EventMonitor {
         long sinceTs = QueryHelper.resolveLongAlias(args, 0L, "since_ts", "sinceTs");
         Long expectedEpoch = QueryHelper.resolveNullableLongAlias(args, "expectedEpoch", "expected_epoch");
         int safeLimit = QueryHelper.resolveMaxItems(args, 200, 2000);
-        boolean hasCursor = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (args.has("cursor") && !args.get("cursor").isJsonNull()));
+        String rawCursor = QueryHelper.resolveStringAlias(args, "", "cursor");
+        QueryHelper.WatermarkCursor watermark = QueryHelper.parseWatermarkCursor(rawCursor);
+        boolean hasOffset = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (!rawCursor.isEmpty() && watermark == null));
         int offset = QueryHelper.resolveOffset(args);
         boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
         List<String> fields = QueryHelper.parseStringList(args, "fields");
-        return queryInternal(typeFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasCursor, expectedEpoch, compact, fields);
+        return queryInternal(typeFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasOffset, watermark, expectedEpoch, compact, fields);
     }
 
     public JsonObject query(String typeFilter, String regexFilter, long sinceId, int limit, Long expectedEpoch) {
-        return queryInternal(typeFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 50 : limit, 2000)), 0, false, expectedEpoch, false, List.of());
+        return queryInternal(typeFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 50 : limit, 2000)), 0, false, null, expectedEpoch, false, List.of());
     }
 
-    private JsonObject queryInternal(String typeFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasCursor, Long expectedEpoch, boolean compact, List<String> fields) {
+    private JsonObject queryInternal(String typeFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasOffset, QueryHelper.WatermarkCursor watermark, Long expectedEpoch, boolean compact, List<String> fields) {
         String typeLower = (typeFilter == null || typeFilter.isBlank()) ? null : typeFilter.toLowerCase(Locale.ROOT);
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
         JsonArray items = new JsonArray();
@@ -273,51 +275,84 @@ public final class EventMonitor {
         Long lastTs = null;
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
+        List<ClientEvent> snapshot;
         synchronized (buffer) {
             snap = snapshotLocked();
             totalRec = totalRecorded;
-            gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            List<ClientEvent> allMatched = new ArrayList<>();
-            for (ClientEvent ev : buffer) {
-                if (ev.id() <= sinceId) continue;
-                if (sinceTs > 0L && ev.timestampMs() < sinceTs) continue;
-                if (typeLower != null && !ev.type().toLowerCase(Locale.ROOT).contains(typeLower)) continue;
-                if (pattern != null && !pattern.matcher(ev.data().toString()).find() && !pattern.matcher(ev.type()).find()) continue;
-                allMatched.add(ev);
-            }
-            matchedCount = allMatched.size();
-            int startIdx = hasCursor ? Math.min(offset, matchedCount) : Math.max(0, matchedCount - safeLimit);
-            int endIdx = Math.min(matchedCount, startIdx + safeLimit);
-            for (int i = startIdx; i < endIdx; i++) {
-                ClientEvent ev = allMatched.get(i);
-                if (firstTs == null) firstTs = ev.timestampMs();
-                lastTs = ev.timestampMs();
-                if (compact) {
-                    JsonObject o = new JsonObject();
-                    o.addProperty("id", ev.id());
-                    o.addProperty("timestampMs", ev.timestampMs());
-                    o.addProperty("type", ev.type());
-                    items.add(o);
-                } else {
-                    items.add(ev.toJson());
-                }
-            }
-            if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
-            boolean truncated = hasCursor ? (endIdx < matchedCount) : (matchedCount > safeLimit || snap.evictedCount() > 0L);
-            String nextCursor = (hasCursor && endIdx < matchedCount)
-                    ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
-                    : (matchedCount > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
-            JsonObject res = new JsonObject();
-            res.addProperty("ok", true);
-            BufferIntegrity.attachMetadata(res, snap, gap);
-            QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
-            res.addProperty("matched", matchedCount);
-            res.addProperty("returned", items.size());
-            TelemetryWriter w = this.telemetryWriter;
-            if (w != null) res.addProperty("output_file", w.getOutputFile().toString());
-            res.add("events", items);
-            return res;
+            long gapSinceId = (watermark != null && watermark.direction() == 'a') ? watermark.id() : sinceId;
+            Long gapEpoch = watermark != null ? Long.valueOf(watermark.epoch()) : expectedEpoch;
+            gap = BufferIntegrity.evaluateGap(snap, gapSinceId, gapEpoch);
+            snapshot = new ArrayList<>(buffer);
         }
+        List<ClientEvent> allMatched = new ArrayList<>();
+        for (ClientEvent ev : snapshot) {
+            if (ev.id() <= sinceId) continue;
+            if (sinceTs > 0L && ev.timestampMs() < sinceTs) continue;
+            if (watermark != null) {
+                if (watermark.direction() == 'b' && ev.id() >= watermark.id()) continue;
+                if (watermark.direction() == 'a' && ev.id() <= watermark.id()) continue;
+            }
+            if (typeLower != null && !ev.type().toLowerCase(Locale.ROOT).contains(typeLower)) continue;
+            if (pattern != null && !pattern.matcher(ev.data().toString()).find() && !pattern.matcher(ev.type()).find()) continue;
+            allMatched.add(ev);
+        }
+        matchedCount = allMatched.size();
+        int startIdx;
+        int endIdx;
+        if (watermark != null && watermark.direction() == 'a') {
+            startIdx = 0;
+            endIdx = Math.min(matchedCount, safeLimit);
+        } else if (hasOffset) {
+            startIdx = Math.min(offset, matchedCount);
+            endIdx = Math.min(matchedCount, startIdx + safeLimit);
+        } else {
+            startIdx = Math.max(0, matchedCount - safeLimit);
+            endIdx = matchedCount;
+        }
+        Long firstReturnedId = null;
+        Long lastReturnedId = null;
+        for (int i = startIdx; i < endIdx; i++) {
+            ClientEvent ev = allMatched.get(i);
+            if (firstTs == null) firstTs = ev.timestampMs();
+            lastTs = ev.timestampMs();
+            if (firstReturnedId == null) firstReturnedId = ev.id();
+            lastReturnedId = ev.id();
+            if (compact) {
+                JsonObject o = new JsonObject();
+                o.addProperty("id", ev.id());
+                o.addProperty("timestampMs", ev.timestampMs());
+                o.addProperty("type", ev.type());
+                items.add(o);
+            } else {
+                items.add(ev.toJson());
+            }
+        }
+        if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
+        boolean hasOlder = startIdx > 0;
+        boolean hasNewer = endIdx < matchedCount;
+        boolean truncated = hasOlder || hasNewer || (watermark == null && !hasOffset && snap.evictedCount() > 0L);
+        String nextCursor = (hasOlder && firstReturnedId != null)
+                ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'b', firstReturnedId)
+                : (hasNewer && lastReturnedId != null ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId) : null);
+        String prevCursor = (lastReturnedId != null)
+                ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId)
+                : null;
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("cursor_mode", "id_watermark");
+        BufferIntegrity.attachMetadata(res, snap, gap);
+        if (gap.bufferGap()) {
+            res.addProperty("gap_detected", true);
+            if (gap.gapReason() != null) res.addProperty("gap_reason", gap.gapReason());
+        }
+        QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
+        if (prevCursor != null) res.addProperty("prev_cursor", prevCursor);
+        res.addProperty("matched", matchedCount);
+        res.addProperty("returned", items.size());
+        TelemetryWriter w = this.telemetryWriter;
+        if (w != null) res.addProperty("output_file", w.getOutputFile().toString());
+        res.add("events", items);
+        return res;
     }
 
     public String getLastScreenClass() {

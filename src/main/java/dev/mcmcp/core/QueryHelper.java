@@ -58,8 +58,33 @@ public final class QueryHelper {
         }
     }
 
+    public record WatermarkCursor(long epoch, char direction, long id) {}
+
     public static String makeCursor(long epoch, int nextOffset) {
         return epoch + "-" + nextOffset;
+    }
+
+    public static String makeWatermarkCursor(long epoch, char direction, long id) {
+        char d = (direction == 'a') ? 'a' : 'b';
+        return "e" + epoch + ":" + d + ":" + Math.max(0L, id);
+    }
+
+    public static WatermarkCursor parseWatermarkCursor(String cursor) {
+        if (cursor == null || cursor.isBlank()) return null;
+        String clean = cursor.trim();
+        String[] parts = clean.split(":");
+        if (parts.length != 3) return null;
+        try {
+            String ep = parts[0].startsWith("e") || parts[0].startsWith("E") ? parts[0].substring(1) : parts[0];
+            long epoch = Long.parseLong(ep);
+            String dStr = parts[1].toLowerCase(Locale.ROOT);
+            char dir = "a".equals(dStr) ? 'a' : ("b".equals(dStr) ? 'b' : '?');
+            if (dir == '?') return null;
+            long id = Long.parseLong(parts[2]);
+            return new WatermarkCursor(epoch, dir, id);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     public static long resolveLongAlias(JsonObject args, long fallback, String... keys) {

@@ -1176,10 +1176,21 @@ public final class ActionSimulator {
     private record MarkedEntity(int mark, int id, String uuid, String type, String name, double dist, int screenX, int screenY) {}
 
     public JsonObject captureScreenshot(JsonObject args) {
-        boolean includeBase64 = JsonUtil.getBool(args, "includeBase64", true);
+        boolean includeBase64 = JsonUtil.getBool(args, "includeBase64", false);
         boolean marks = JsonUtil.getBool(args, "marks", false);
         int maxWidth = JsonUtil.getInt(args, "max_width", JsonUtil.getInt(args, "maxWidth", 0));
+        if (maxWidth > 0 && maxWidth < 64) {
+            return JsonUtil.errorWithCode("INVALID_ARGUMENT", "Parameter 'max_width' must be an integer >= 64.");
+        }
         int quality = JsonUtil.getInt(args, "quality", 100);
+        if (quality < 1 || quality > 100) {
+            return JsonUtil.errorWithCode("INVALID_ARGUMENT", "Parameter 'quality' must be an integer between 1 and 100.");
+        }
+        String format = JsonUtil.getString(args, "format", "").trim().toLowerCase(Locale.ROOT);
+        if (!format.isEmpty() && !"png".equals(format) && !"jpeg".equals(format) && !"jpg".equals(format)) {
+            return JsonUtil.errorWithCode("INVALID_ARGUMENT", "Parameter 'format' must be 'png' or 'jpeg'.");
+        }
+        boolean saveToDisk = JsonUtil.getBool(args, "save_to_disk", JsonUtil.getBool(args, "saveToDisk", true));
         int[] region = null;
         if (args != null && args.has("region") && args.get("region").isJsonObject()) {
             JsonObject rg = args.getAsJsonObject("region");
@@ -1190,14 +1201,18 @@ public final class ActionSimulator {
                     JsonUtil.getInt(rg, "height", 0)
             };
         }
-        return captureScreenshot(includeBase64, marks, maxWidth, quality, region);
+        return captureScreenshot(includeBase64, marks, maxWidth, quality, region, format, saveToDisk);
     }
 
     public JsonObject captureScreenshot(boolean includeBase64, boolean marks) {
-        return captureScreenshot(includeBase64, marks, 0, 100, null);
+        return captureScreenshot(includeBase64, marks, 0, 100, null, "", true);
     }
 
     public JsonObject captureScreenshot(boolean includeBase64, boolean marks, int maxWidth, int quality, int[] region) {
+        return captureScreenshot(includeBase64, marks, maxWidth, quality, region, "", true);
+    }
+
+    public JsonObject captureScreenshot(boolean includeBase64, boolean marks, int maxWidth, int quality, int[] region, String format, boolean saveToDisk) {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
@@ -1215,16 +1230,25 @@ public final class ActionSimulator {
                                 drawEntityMarkBadge(image, m.screenX(), m.screenY(), m.mark());
                             }
                         }
-                        Path dir = FabricLoader.getInstance().getGameDir().resolve("screenshots").resolve("mcmcp");
-                        Files.createDirectories(dir);
-                        Path outFile = dir.resolve("mcp_" + System.currentTimeMillis() + ".png");
-                        image.writeToFile(outFile);
+                        int origW = image.getWidth();
+                        int origH = image.getHeight();
+                        boolean useJpeg = "jpeg".equals(format) || "jpg".equals(format) || (format.isEmpty() && quality > 0 && quality < 100);
+                        Path outFile = null;
+                        if (saveToDisk) {
+                            Path dir = FabricLoader.getInstance().getGameDir().resolve("screenshots").resolve("mcmcp");
+                            Files.createDirectories(dir);
+                            outFile = dir.resolve("mcp_" + System.currentTimeMillis() + ".png");
+                            image.writeToFile(outFile);
+                        }
 
                         JsonObject res = new JsonObject();
                         res.addProperty("ok", true);
-                        res.addProperty("path", outFile.toAbsolutePath().toString());
-                        res.addProperty("width", image.getWidth());
-                        res.addProperty("height", image.getHeight());
+                        if (outFile != null) res.addProperty("path", outFile.toAbsolutePath().toString());
+                        res.addProperty("save_to_disk", saveToDisk);
+                        res.addProperty("original_width", origW);
+                        res.addProperty("original_height", origH);
+                        res.addProperty("width", origW);
+                        res.addProperty("height", origH);
                         if (marks) {
                             JsonArray arr = new JsonArray();
                             for (MarkedEntity m : projectedMarks) {
@@ -1243,13 +1267,23 @@ public final class ActionSimulator {
                             res.addProperty("markCount", arr.size());
                         }
                         if (includeBase64) {
-                            boolean needPost = maxWidth > 0 || (quality > 0 && quality < 100) || (region != null && region[2] > 0 && region[3] > 0);
-                            if (!needPost) {
+                            boolean needPost = maxWidth > 0 || useJpeg || (region != null && region[2] > 0 && region[3] > 0);
+                            if (!needPost && outFile != null) {
                                 byte[] pngBytes = Files.readAllBytes(outFile);
                                 res.addProperty("mimeType", "image/png");
                                 res.addProperty("base64", Base64.getEncoder().encodeToString(pngBytes));
                             } else {
-                                java.awt.image.BufferedImage bi = javax.imageio.ImageIO.read(outFile.toFile());
+                                java.awt.image.BufferedImage bi;
+                                if (outFile != null) {
+                                    bi = javax.imageio.ImageIO.read(outFile.toFile());
+                                } else {
+                                    bi = new java.awt.image.BufferedImage(origW, origH, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+                                    for (int py = 0; py < origH; py++) {
+                                        for (int px = 0; px < origW; px++) {
+                                            bi.setRGB(px, py, image.getPixel(px, py));
+                                        }
+                                    }
+                                }
                                 if (region != null && region[2] > 0 && region[3] > 0) {
                                     int rx = Math.max(0, Math.min(region[0], bi.getWidth() - 1));
                                     int ry = Math.max(0, Math.min(region[1], bi.getHeight() - 1));
@@ -1268,7 +1302,7 @@ public final class ActionSimulator {
                                     bi = scaled;
                                 }
                                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
-                                if (quality > 0 && quality < 100) {
+                                if (useJpeg) {
                                     java.awt.image.BufferedImage rgb = (bi.getType() == java.awt.image.BufferedImage.TYPE_INT_RGB) ? bi : new java.awt.image.BufferedImage(bi.getWidth(), bi.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
                                     if (rgb != bi) {
                                         java.awt.Graphics2D g = rgb.createGraphics();
@@ -1290,6 +1324,8 @@ public final class ActionSimulator {
                                     javax.imageio.ImageIO.write(bi, "png", baos);
                                     res.addProperty("mimeType", "image/png");
                                 }
+                                res.addProperty("width", bi.getWidth());
+                                res.addProperty("height", bi.getHeight());
                                 res.addProperty("outputWidth", bi.getWidth());
                                 res.addProperty("outputHeight", bi.getHeight());
                                 res.addProperty("base64", Base64.getEncoder().encodeToString(baos.toByteArray()));

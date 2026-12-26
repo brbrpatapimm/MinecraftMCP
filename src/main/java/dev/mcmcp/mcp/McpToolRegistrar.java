@@ -441,6 +441,10 @@ public final class McpToolRegistrar {
                         entry("type", JsonUtil.prop("string", "Substring filter on entity registry ID (e.g. 'zombie', 'item', 'villager')")),
                         entry("name", JsonUtil.prop("string", "Substring filter on entity custom/display name")),
                         entry("maxResults", JsonUtil.prop("integer", "Maximum returned entities sorted by distance (default: 50, max: 250)")),
+                        entry("max_items", JsonUtil.prop("integer", "Alias for maxResults (token-saving contract)")),
+                        entry("cursor", JsonUtil.prop("string", "Pagination cursor")),
+                        entry("compact", JsonUtil.prop("boolean", "Return compact entity fields (default: false)")),
+                        entry("fields", JsonUtil.stringArrayProp("Optional list of fields to project")),
                         entry("includePlayer", JsonUtil.prop("boolean", "Include local player in results (default: false)")),
                         entry("x", JsonUtil.prop("number", "Optional center X coordinate")),
                         entry("y", JsonUtil.prop("number", "Optional center Y coordinate")),
@@ -458,6 +462,10 @@ public final class McpToolRegistrar {
                         entry("onlyBlockEntities", JsonUtil.prop("boolean", "Return only blocks that have a BlockEntity (default: false)")),
                         entry("includeAir", JsonUtil.prop("boolean", "Include air blocks (default: false)")),
                         entry("maxResults", JsonUtil.prop("integer", "Maximum returned blocks (default: 150, max: 1000)")),
+                        entry("max_items", JsonUtil.prop("integer", "Alias for maxResults (token-saving contract)")),
+                        entry("cursor", JsonUtil.prop("string", "Pagination cursor")),
+                        entry("compact", JsonUtil.prop("boolean", "Return compact block fields (default: false)")),
+                        entry("fields", JsonUtil.stringArrayProp("Optional list of fields to project")),
                         entry("x", JsonUtil.prop("integer", "Optional center block X")),
                         entry("y", JsonUtil.prop("integer", "Optional center block Y")),
                         entry("z", JsonUtil.prop("integer", "Optional center block Z"))
@@ -522,7 +530,13 @@ public final class McpToolRegistrar {
                         entry("regex", JsonUtil.prop("string", "Regex filter on log message/stacktrace")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only entries with id > sinceId (default: 0)")),
                         entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit buffer clear")),
+                        entry("since_ts", JsonUtil.prop("integer", "Return only entries with timestamp >= since_ts (epoch ms)")),
+                        entry("offset", JsonUtil.prop("integer", "Pagination offset")),
+                        entry("cursor", JsonUtil.prop("string", "Pagination cursor")),
                         entry("limit", JsonUtil.prop("integer", "Maximum entries/reports returned (default: 100 live, 3 crash_reports)")),
+                        entry("max_items", JsonUtil.prop("integer", "Alias for limit (token-saving contract)")),
+                        entry("compact", JsonUtil.prop("boolean", "Return compact log entries (default: false)")),
+                        entry("fields", JsonUtil.stringArrayProp("Optional list of fields to project")),
                         entry("maxChars", JsonUtil.prop("integer", "Max chars per crash report (default: 4000, max: 16000)")),
                         entry("errorsOnly", JsonUtil.prop("boolean", "Only return WARN/ERROR/FATAL or entries with throwables (default: false)")),
                         entry("clear", JsonUtil.prop("boolean", "Clear live log buffer instead of querying (default: false)"))
@@ -865,7 +879,9 @@ public final class McpToolRegistrar {
                 "Draw live 3D debug gizmos in the Minecraft world (box, line, arrow, point, text3d) or 2D HUD text lines with custom hex color and TTL.",
                 schema(
                         entry("id", JsonUtil.prop("string", "Unique overlay ID (replaces existing overlay with same ID)")),
-                        entry("kind", JsonUtil.enumProp("Overlay kind (default: box)", "box", "line", "arrow", "point", "text3d", "hud")),
+                        entry("kind", JsonUtil.enumProp("Overlay kind (default: box)", "box", "line", "arrow", "point", "text3d", "hud", "crosshair_line", "entity_box", "perf_hud")),
+                        entry("enabled", JsonUtil.prop("boolean", "Enable/disable overlay (used by perf_hud)")),
+                        entry("entity_id", JsonUtil.prop("integer", "Target entity ID (for entity_box / crosshair_line)")),
                         entry("x", JsonUtil.prop("number", "Start/center X coordinate")),
                         entry("y", JsonUtil.prop("number", "Start/center Y coordinate")),
                         entry("z", JsonUtil.prop("number", "Start/center Z coordinate")),
@@ -1099,15 +1115,17 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "capture_screenshot",
-                "Capture the live Minecraft client framebuffer as a PNG file (saved under screenshots/mcmcp), optionally returning base64 and/or numbered entity markers (marks=true).",
+                "Capture the live Minecraft client framebuffer (saved under screenshots/mcmcp unless save_to_disk=false), optionally resizing (max_width), cropping (region), encoding JPEG/PNG (format/quality), returning base64, and/or adding entity markers (marks=true).",
                 schema(
-                        entry("includeBase64", JsonUtil.prop("boolean", "Include base64-encoded PNG data in response (default: false)")),
-                        entry("marks", JsonUtil.prop("boolean", "Overlay numbered markers (#1, #2...) on visible living entities and return their IDs/UUIDs (default: false)"))
+                        entry("includeBase64", JsonUtil.prop("boolean", "Include base64-encoded image data in response (default: false)")),
+                        entry("marks", JsonUtil.prop("boolean", "Overlay numbered markers (#1, #2...) on visible living entities and return their IDs/UUIDs (default: false)")),
+                        entry("max_width", JsonUtil.prop("integer", "Optional maximum output width in pixels (>=64) to resize image and save tokens")),
+                        entry("quality", JsonUtil.prop("integer", "Optional compression quality 1-100 (values <100 encode JPEG when format is omitted or jpeg)")),
+                        entry("format", JsonUtil.enumProp("Output image format (default: png)", "png", "jpeg")),
+                        entry("save_to_disk", JsonUtil.prop("boolean", "Save screenshot file to screenshots/mcmcp (default: true; false skips disk I/O)")),
+                        entry("region", regionSchema())
                 ),
-                args -> actionSimulator.captureScreenshot(
-                        JsonUtil.getBool(args, "includeBase64", false),
-                        JsonUtil.getBool(args, "marks", false)
-                ),
+                actionSimulator::captureScreenshot,
                 Annotations.READ_ONLY,
                 args -> JsonUtil.getBool(args, "marks", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
         ));
@@ -1159,7 +1177,11 @@ public final class McpToolRegistrar {
                         entry("registry", JsonUtil.enumProp("Registry name or 'list' for counts (default: list)", "list", "block", "item", "entity_type", "mob_effect", "sound_event", "particle_type", "menu", "block_entity_type", "fluid", "attribute")),
                         entry("namespace", JsonUtil.prop("string", "Optional namespace filter (e.g. 'minecraft' or mod id)")),
                         entry("query", JsonUtil.prop("string", "Optional case-insensitive substring filter")),
-                        entry("limit", JsonUtil.prop("integer", "Max IDs returned (1-500, default: 100)"))
+                        entry("limit", JsonUtil.prop("integer", "Max IDs returned (1-500, default: 100)")),
+                        entry("max_items", JsonUtil.prop("integer", "Alias for limit (token-saving contract)")),
+                        entry("cursor", JsonUtil.prop("string", "Pagination cursor")),
+                        entry("compact", JsonUtil.prop("boolean", "Return compact entries (default: false)")),
+                        entry("fields", JsonUtil.stringArrayProp("Optional list of fields to project"))
                 ),
                 registryInspector::listRegistry,
                 Annotations.READ_ONLY
@@ -1184,17 +1206,24 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "record_actions",
-                "Record player actions (screen changes, hotbar slots, waypoints, chat replies) and export a runnable JSON E2E test spec under config/mcmcp_tests/.",
+                "Record player actions (screen changes, hotbar slots, waypoints, chat replies) and export a runnable JSON E2E test spec under config/mcmcp_tests/, or control 20 Hz telemetry recording.",
                 schema(
                         entry("action", JsonUtil.enumProp("Recorder action (default: status)", "start", "stop", "status", "export_e2e", "telemetry_start", "telemetry_stop", "telemetry_status")),
                         entry("name", JsonUtil.prop("string", "Recording / test spec name (default: recorded_flow)")),
-                        entry("export", JsonUtil.prop("boolean", "Auto-export E2E JSON spec on stop (default: true)"))
+                        entry("export", JsonUtil.prop("boolean", "Auto-export E2E JSON spec on stop (default: true)")),
+                        entry("persist_to_file", JsonUtil.prop("boolean", "Stream recorded steps to JSONL/CSV without memory cap (default: false)")),
+                        entry("format", JsonUtil.enumProp("Persistence file format (default: jsonl)", "jsonl", "csv")),
+                        entry("session_id", JsonUtil.prop("string", "Optional telemetry/recording session ID")),
+                        entry("per_frame", JsonUtil.prop("boolean", "Capture telemetry per render frame instead of per tick (default: false)"))
                 ),
                 actionRecorder::handle,
                 Annotations.LOCAL_STATE,
-                args -> "status".equalsIgnoreCase(JsonUtil.getString(args, "action", "status").trim())
-                        ? SafetyGuard.AccessLevel.READ_ONLY
-                        : SafetyGuard.AccessLevel.MUTATING
+                args -> {
+                    String a = JsonUtil.getString(args, "action", "status").toLowerCase().trim();
+                    return ("status".equals(a) || "telemetry_status".equals(a))
+                            ? SafetyGuard.AccessLevel.READ_ONLY
+                            : SafetyGuard.AccessLevel.MUTATING;
+                }
         ));
 
         // 5. Sandboxed Live JS Scripting
@@ -1415,6 +1444,19 @@ public final class McpToolRegistrar {
         msg.add("content", content);
         msgs.add(msg);
         return msgs;
+    }
+
+    private static JsonObject regionSchema() {
+        JsonObject props = new JsonObject();
+        props.add("x", JsonUtil.prop("integer", "Crop origin X in pixels"));
+        props.add("y", JsonUtil.prop("integer", "Crop origin Y in pixels"));
+        props.add("width", JsonUtil.prop("integer", "Crop width in pixels"));
+        props.add("height", JsonUtil.prop("integer", "Crop height in pixels"));
+        JsonObject obj = new JsonObject();
+        obj.addProperty("type", "object");
+        obj.addProperty("description", "Optional crop rectangle {x, y, width, height}");
+        obj.add("properties", props);
+        return obj;
     }
 
     @SafeVarargs

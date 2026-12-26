@@ -55,6 +55,30 @@ public final class ReflectionInspector {
 
     private record JarMeta(String jarPath, long lastModifiedMs, long sizeBytes, String sha256Short) {}
     private final Map<String, JarMeta> jarMetaCache = new ConcurrentHashMap<>();
+    private final Map<String, JarMeta> startupJarMeta = new ConcurrentHashMap<>();
+    private volatile boolean startupSnapshotCaptured = false;
+
+    private void ensureStartupSnapshot() {
+        if (startupSnapshotCaptured) return;
+        synchronized (startupJarMeta) {
+            if (startupSnapshotCaptured) return;
+            try {
+                FabricLoader loader = FabricLoader.getInstance();
+                if (loader != null) {
+                    for (ModContainer mod : loader.getAllMods()) {
+                        String id = mod.getMetadata().getId();
+                        JarMeta jm = resolveJarMeta(mod);
+                        if (jm != null) {
+                            startupJarMeta.putIfAbsent(id, jm);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Safe outside Fabric runtime (e.g. unit tests)
+            }
+            startupSnapshotCaptured = true;
+        }
+    }
 
     private JarMeta resolveJarMeta(ModContainer mod) {
         try {
@@ -88,8 +112,10 @@ public final class ReflectionInspector {
     }
 
     public JsonObject buildModBuildMetadata(String filterModId) {
+        ensureStartupSnapshot();
         String filterLower = (filterModId == null || filterModId.isBlank()) ? null : filterModId.toLowerCase(Locale.ROOT).trim();
         JsonArray arr = new JsonArray();
+        JsonArray staleMods = new JsonArray();
         FabricLoader.getInstance().getAllMods().stream()
                 .sorted(Comparator.comparing(m -> m.getMetadata().getId()))
                 .forEach(mod -> {
@@ -108,24 +134,39 @@ public final class ReflectionInspector {
                     o.addProperty("id", id);
                     o.addProperty("version", meta.getVersion().getFriendlyString());
                     if (jm != null) {
+                        JarMeta loaded = startupJarMeta.computeIfAbsent(id, k -> jm);
+                        boolean diskChanged = !loaded.sha256Short().equals(jm.sha256Short());
                         o.addProperty("jar_path", jm.jarPath());
                         o.addProperty("last_modified_ms", jm.lastModifiedMs());
                         o.addProperty("sha256_short", jm.sha256Short());
+                        o.addProperty("loaded_mtime_ms", loaded.lastModifiedMs());
+                        o.addProperty("loaded_sha256_short", loaded.sha256Short());
+                        o.addProperty("disk_changed", diskChanged);
+                        if (diskChanged) {
+                            staleMods.add(id);
+                        }
                     }
                     arr.add(o);
                 });
         JsonObject out = new JsonObject();
         out.add("mods", arr);
         out.addProperty("count", arr.size());
+        out.addProperty("restart_required", !staleMods.isEmpty());
+        out.add("stale_mods", staleMods);
         FabricLoader.getInstance().getModContainer("mcmcp").ifPresent(self -> {
             JarMeta jm = resolveJarMeta(self);
             if (jm != null) {
+                JarMeta loaded = startupJarMeta.computeIfAbsent("mcmcp", k -> jm);
+                boolean diskChanged = !loaded.sha256Short().equals(jm.sha256Short());
                 JsonObject sObj = new JsonObject();
                 sObj.addProperty("id", "mcmcp");
                 sObj.addProperty("version", self.getMetadata().getVersion().getFriendlyString());
                 sObj.addProperty("jar_path", jm.jarPath());
                 sObj.addProperty("last_modified_ms", jm.lastModifiedMs());
                 sObj.addProperty("sha256_short", jm.sha256Short());
+                sObj.addProperty("loaded_mtime_ms", loaded.lastModifiedMs());
+                sObj.addProperty("loaded_sha256_short", loaded.sha256Short());
+                sObj.addProperty("disk_changed", diskChanged);
                 out.add("self", sObj);
             }
         });

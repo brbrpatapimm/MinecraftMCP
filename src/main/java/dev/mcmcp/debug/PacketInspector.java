@@ -268,64 +268,82 @@ public final class PacketInspector {
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
 
+        List<PacketRecord> snapshot;
         synchronized (buffer) {
             snap = snapshotLocked();
             totalRec = totalRecorded;
             gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            List<PacketRecord> allMatched = new ArrayList<>();
-            for (PacketRecord rec : buffer) {
-                if (rec.id() <= sinceId) continue;
-                if (sinceMs > 0L && rec.timestampMs() < sinceMs) continue;
-                if (dirUpper != null && !dirUpper.equals("ALL") && !rec.direction().equals(dirUpper)) continue;
-                String pidLower = rec.packetId().toLowerCase(Locale.ROOT);
-                String clsLower = rec.className().toLowerCase(Locale.ROOT);
-                if (nameLower != null && !pidLower.contains(nameLower) && !clsLower.contains(nameLower)) continue;
-                if (!typesLower.isEmpty() && typesLower.stream().noneMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
-                if (!exclLower.isEmpty() && exclLower.stream().anyMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
-                if (containsLower != null) {
-                    boolean hit = pidLower.contains(containsLower) || clsLower.contains(containsLower)
-                            || (rec.fields() != null && rec.fields().toString().toLowerCase(Locale.ROOT).contains(containsLower));
-                    if (!hit) continue;
-                }
-                if (pattern != null) {
-                    boolean hit = pattern.matcher(rec.packetId()).find()
-                            || pattern.matcher(rec.className()).find()
-                            || (rec.fields() != null && pattern.matcher(rec.fields().toString()).find());
-                    if (!hit) continue;
-                }
-                allMatched.add(rec);
-                if (firstTs == null) firstTs = rec.timestampMs();
-                lastTs = rec.timestampMs();
-                if (summaryOnly) {
-                    summaryCounts.merge(rec.direction() + ":" + rec.packetId(), 1L, Long::sum);
-                }
+            snapshot = new ArrayList<>(buffer);
+        }
+        List<PacketRecord> allMatched = new ArrayList<>();
+        for (PacketRecord rec : snapshot) {
+            if (rec.id() <= sinceId) continue;
+            if (sinceMs > 0L && rec.timestampMs() < sinceMs) continue;
+            if (dirUpper != null && !dirUpper.equals("ALL") && !rec.direction().equals(dirUpper)) continue;
+            String pidLower = rec.packetId().toLowerCase(Locale.ROOT);
+            String clsLower = rec.className().toLowerCase(Locale.ROOT);
+            if (nameLower != null && !pidLower.contains(nameLower) && !clsLower.contains(nameLower)) continue;
+            if (!typesLower.isEmpty() && typesLower.stream().noneMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
+            if (!exclLower.isEmpty() && exclLower.stream().anyMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
+            if (containsLower != null) {
+                boolean hit = pidLower.contains(containsLower) || clsLower.contains(containsLower)
+                        || (rec.fields() != null && rec.fields().toString().toLowerCase(Locale.ROOT).contains(containsLower));
+                if (!hit) continue;
             }
-            matchedCount = allMatched.size();
-            if (!summaryOnly) {
-                int startIdx = hasCursor ? Math.min(offset, matchedCount) : Math.max(0, matchedCount - safeLimit);
-                int endIdx = Math.min(matchedCount, startIdx + safeLimit);
-                for (int i = startIdx; i < endIdx; i++) {
-                    items.add(allMatched.get(i).toJson(includeFields, compact));
-                }
-                if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
-                boolean truncated = hasCursor ? (endIdx < matchedCount) : (matchedCount > safeLimit || snap.evictedCount() > 0L);
-                String nextCursor = (hasCursor && endIdx < matchedCount)
-                        ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
-                        : (matchedCount > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
+            if (pattern != null) {
+                boolean hit = pattern.matcher(rec.packetId()).find()
+                        || pattern.matcher(rec.className()).find()
+                        || (rec.fields() != null && pattern.matcher(rec.fields().toString()).find());
+                if (!hit) continue;
+            }
+            allMatched.add(rec);
+            if (firstTs == null) firstTs = rec.timestampMs();
+            lastTs = rec.timestampMs();
+            if (summaryOnly) {
+                summaryCounts.merge(rec.direction() + ":" + rec.packetId(), 1L, Long::sum);
+            }
+        }
+        matchedCount = allMatched.size();
+        if (!summaryOnly) {
+            int startIdx = hasCursor ? Math.min(offset, matchedCount) : Math.max(0, matchedCount - safeLimit);
+            int endIdx = Math.min(matchedCount, startIdx + safeLimit);
+            Long firstReturnedId = null;
+            Long lastReturnedId = null;
+            for (int i = startIdx; i < endIdx; i++) {
+                PacketRecord r = allMatched.get(i);
+                if (firstReturnedId == null) firstReturnedId = r.id();
+                lastReturnedId = r.id();
+                items.add(r.toJson(includeFields, compact));
+            }
+            if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
+            boolean hasOlder = startIdx > 0;
+            boolean hasNewer = endIdx < matchedCount;
+            boolean truncated = hasOlder || hasNewer || (!hasCursor && snap.evictedCount() > 0L);
+            String nextCursor = (hasOlder && firstReturnedId != null)
+                    ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'b', firstReturnedId)
+                    : (hasNewer && lastReturnedId != null ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId) : null);
+            String prevCursor = (lastReturnedId != null)
+                    ? QueryHelper.makeWatermarkCursor(snap.bufferEpoch(), 'a', lastReturnedId)
+                    : null;
 
-                JsonObject res = new JsonObject();
-                res.addProperty("ok", true);
-                res.addProperty("captureEnabled", captureEnabled.get());
-                res.addProperty("captureFieldsEnabled", captureFields.get());
-                BufferIntegrity.attachMetadata(res, snap, gap);
-                QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
-                res.addProperty("totalInbound", totalInbound.get());
-                res.addProperty("totalOutbound", totalOutbound.get());
-                res.addProperty("matched", matchedCount);
-                res.addProperty("returned", items.size());
-                res.add("packets", items);
-                return res;
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            res.addProperty("cursor_mode", "id_watermark");
+            res.addProperty("captureEnabled", captureEnabled.get());
+            res.addProperty("captureFieldsEnabled", captureFields.get());
+            BufferIntegrity.attachMetadata(res, snap, gap);
+            if (gap.bufferGap()) {
+                res.addProperty("gap_detected", true);
+                if (gap.gapReason() != null) res.addProperty("gap_reason", gap.gapReason());
             }
+            QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
+            if (prevCursor != null) res.addProperty("prev_cursor", prevCursor);
+            res.addProperty("totalInbound", totalInbound.get());
+            res.addProperty("totalOutbound", totalOutbound.get());
+            res.addProperty("matched", matchedCount);
+            res.addProperty("returned", items.size());
+            res.add("packets", items);
+            return res;
         }
 
         double spanSec = (firstTs != null && lastTs != null && lastTs > firstTs) ? Math.max(0.05, (lastTs - firstTs) / 1000.0) : 1.0;

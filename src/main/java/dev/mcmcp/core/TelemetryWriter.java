@@ -10,7 +10,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 /**
  * Thread-safe streaming JSONL / CSV writer with path-traversal protection and size-based file rotation.
@@ -63,8 +67,43 @@ public final class TelemetryWriter implements AutoCloseable {
         return clean.length() > 64 ? clean.substring(0, 64) : clean;
     }
 
+    public Path getBaseDir() {
+        return baseDir;
+    }
+
     public Path getOutputFile() {
         return currentFile;
+    }
+
+    public static List<Path> listSessionFiles(Path baseDir, String sessionId, String format) {
+        if (baseDir == null || !Files.isDirectory(baseDir)) return List.of();
+        Path normBase = baseDir.toAbsolutePath().normalize();
+        String safeSession = sanitizeSessionId(sessionId);
+        String ext = "csv".equalsIgnoreCase(format) ? "csv" : "jsonl";
+        String prefix = safeSession + ".";
+        String suffix = "." + ext;
+        List<Path> rotated = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(normBase)) {
+            stream.forEach(p -> {
+                String name = p.getFileName().toString();
+                if (!name.startsWith(prefix) || !name.endsWith(suffix)) return;
+                String mid = name.substring(prefix.length(), name.length() - suffix.length());
+                try {
+                    Integer.parseInt(mid);
+                    rotated.add(p.toAbsolutePath().normalize());
+                } catch (NumberFormatException ignored) {}
+            });
+        } catch (IOException ignored) {}
+        rotated.sort(Comparator.comparingInt(p -> {
+            String name = p.getFileName().toString();
+            String mid = name.substring(prefix.length(), name.length() - suffix.length());
+            return Integer.parseInt(mid);
+        }));
+        Path active = normBase.resolve(safeSession + suffix).toAbsolutePath().normalize();
+        if (active.startsWith(normBase) && Files.isRegularFile(active)) {
+            rotated.add(active);
+        }
+        return rotated;
     }
 
     public String getOutputFileRelativeHint() {

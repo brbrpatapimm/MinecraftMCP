@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.7.1] - 2026-12-27
+
+### Fixed
+- **`capture_screenshot` wiring & schema parity (`McpToolRegistrar`, `ActionSimulator`)**: Routed `capture_screenshot` directly to `actionSimulator::captureScreenshot`, exposing `max_width`, `quality`, `format`, `save_to_disk`, and `region`. Synced missing schema parameters across `scan_entities`, `scan_blocks`, `query_logs`, `list_registry`, `set_overlay`, and `record_actions`.
+- **Watermark ID cursors (`QueryHelper`, `EventMonitor`, `PacketInspector`, `LogCaptureAppender`)**: Added `WatermarkCursor` (`e<epoch>:<a|b>:<id>`) so ring-buffer eviction no longer skips or duplicates items during backward/forward pagination.
+- **`ActionRecorder` full persisted export (`ActionRecorder`)**: Exposed `in_memory_steps` and `memory_capped`, and streamed all rotated JSONL session files via `TelemetryWriter.listSessionFiles()` when building `export_e2e` specs.
+- **`PacketInspector` & `TelemetryWriter` hardening**: Snapshotted buffers to reduce lock contention and added rotated session file listing helpers.
+
+### Added
+- **MC 1.21.11 core screen/menu mappings (`SymbolResolver`)**: Added 26 Loom-verified Intermediary-to-Mojang mappings including `class_476` (`ContainerScreen`), `class_471` (`AnvilScreen`), `class_418` (`DeathScreen`), `class_492` (`MerchantScreen`), `class_479` (`CraftingScreen`), `class_498` (`SignEditScreen`), `class_1707` (`ChestMenu`), and `class_1723` (`InventoryMenu`).
+- **Startup JAR restart detection (`ReflectionInspector`)**: Captured immutable JVM startup JAR metadata (`loaded_mtime_ms`, `loaded_sha256_short`) and exposed `disk_changed`, `restart_required`, and `stale_mods` in `buildModBuildMetadata()`.
+- **Unicode & custom glyph normalization (`TextNormalizer`)**: Added circled digits/letters, subscript digits, and `loadCustomGlyphs(Path)` for custom PUA glyph mapping files.
+- **Expanded `PERF_HUD` (`VisualOverlayRenderer`)**: Added `1%` low FPS, `frame_ms`, `pitch_vel`, entity count, active script count, and `LEASE`/`KILL` safety indicators.
+- **Unit tests (`UpgradeV171Test`)**: Added regression tests for Loom-verified mappings, Unicode/custom glyph folding, watermark cursors, and v1.7.1 metadata.
+
 ## [1.7.0] - 2026-12-27
 
 ### Fixed
