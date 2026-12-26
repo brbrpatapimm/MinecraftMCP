@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.7.0] - 2026-12-27
+
+### Fixed
+- **SafetyGuard deadlock risk**: `acquireLease()` and `authorizeMutation()` now invoke `fireLeaseExpiryHooks()` outside `synchronized (leaseLock)`.
+- **LocalPathfinder stairs & goal check**: `simplify()` preserves every stair step-up/drop-down waypoint (`dy1 != 0 || dy2 != 0`), and `findPath()` no longer stops 1 block short on standable goals behind walls or height offsets.
+- **EventWaiter `world_change`**: detects same-dimension `ClientLevel` swaps (proxy/sub-server transfers) via `System.identityHashCode(mc.level)` in addition to dimension ID changes.
+- **Config reload (`/mcmcp restart`)**: copies `allowUiControl`, `writeDiscoveryFile`, `instanceName`, and `chatBufferSize`, and reapplies `mainThreadTimeoutMs` and `freezeWatchdog*` settings.
+- **BufferIntegrity `gapReason`**: distinguishes `explicit_clear` (`expectedEpoch < bufferEpoch`) from `epoch_mismatch` (`expectedEpoch > bufferEpoch`).
+
+### Added
+- **`manage_scripts` & sandboxed telemetry (`ScriptEngineService`)**: accepts `script`/`source` aliases for `code` and `script_id`/`scriptId` for `id`; returns actionable validation errors; exposes `script_id`, `running`, `tick_count`, `dropped_events`, `output_file`, and `last_error`; adds built-in sandboxed `telemetry.write`/`writeLine`/`writeCsv` helper writing to `config/mcmcp_telemetry/` with 25 MB rotation.
+- **Telemetry persistence & 20 Hz recorder (`TelemetryWriter`, `TelemetryRecorder`, `EventMonitor`, `LogCaptureAppender`)**: optional JSONL/CSV streaming (`persist_to_file`, `format`, `session_id`), 20 Hz per-tick (optional per-frame) player recorder via `record_actions(action='telemetry_start'|'telemetry_stop'|'telemetry_status')`, and cursor pagination (`since_ts`, `offset`, `cursor`, `max_items`, `total_recorded`, `evicted_count`, `returned_count`, `first_ts`, `last_ts`, `truncated`, `next_cursor`).
+- **Custom font normalization & structured GUI/HUD (`TextNormalizer`, `GuiInspector`, `HudContextScanner`)**: strips `§x` hex/legacy formatting and folds Unicode small-caps/fullwidth/math Latin glyphs to lowercase ASCII; adds `raw` + `normalized` fields, `screen_class`/`screen_class_raw`, structured `container.slots`, and `actionbar_age_ms`.
+- **Mod build metadata (`ReflectionInspector`, `get_status`)**: cached `jar_path`, `last_modified_ms`, and `sha256_short` per loaded mod (`loadedMods`, optional `mod_id` filter).
+- **Action/packet/query ergonomics**: `source: manual|mcp|mod` tagging and uncapped streaming in `ActionRecorder`; `final_distance`/`final_yaw_err`/`elapsed_ms`/`stop_reason` feedback; `query_packets` `types[]`/`exclude_types[]`/`contains`/`since_ms`/`summary_only`; `compact`/`fields[]`/`max_items`/`truncated` across `scan_entities`, `scan_blocks`, `list_registry`, `query_events`, `query_logs`, and `query_packets`; `capture_screenshot` `max_width`/`quality`/`region`; `set_overlay` `crosshair_line`/`entity_box`/`perf_hud`; `wait_for` `screen_opened`/`screen_closed`/`actionbar_matches`/`teleport_detected`.
+
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
 ## [1.6.2] - 2026-12-16

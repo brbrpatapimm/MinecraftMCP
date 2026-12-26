@@ -138,7 +138,12 @@ public final class LocalPathfinder {
                 bestDistSq = curDistSq;
                 bestClosest = cur;
             }
-            if (curDistSq <= 1.5) {
+            boolean reached = cur.equals(goal)
+                    || (cur.y() == goal.y()
+                    && Math.abs(cur.x() - goal.x()) + Math.abs(cur.z() - goal.z()) == 1
+                    && !isStandable(grid, goal.x(), goal.y(), goal.z())
+                    && !grid.isTallBarrier(goal.x(), goal.y(), goal.z()));
+            if (reached) {
                 return new PathResult(true, simplify(reconstruct(cameFrom, cur)), expanded, "ok");
             }
 
@@ -282,7 +287,7 @@ public final class LocalPathfinder {
             NodePos next = raw.get(i + 1);
             int dx1 = cur.x() - prev.x(), dy1 = cur.y() - prev.y(), dz1 = cur.z() - prev.z();
             int dx2 = next.x() - cur.x(), dy2 = next.y() - cur.y(), dz2 = next.z() - cur.z();
-            if (dx1 != dx2 || dy1 != dy2 || dz1 != dz2) {
+            if (dy1 != 0 || dy2 != 0 || dx1 != dx2 || dz1 != dz2) {
                 out.add(cur);
             }
         }

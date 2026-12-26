@@ -3,6 +3,9 @@ package dev.mcmcp.action;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
+import dev.mcmcp.core.QueryHelper;
+import dev.mcmcp.core.TelemetryWriter;
+import dev.mcmcp.debug.TelemetryRecorder;
 import dev.mcmcp.scan.HudContextScanner;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
@@ -44,6 +47,10 @@ public final class ActionRecorder {
     private volatile String sessionName = "recorded_flow";
     private boolean truncated = false;
     private int droppedSteps = 0;
+    private volatile boolean persistToFile = false;
+    private volatile TelemetryWriter stepWriter = null;
+    private volatile TelemetryRecorder telemetryRecorder = null;
+    private volatile long totalRecordedSteps = 0L;
 
     private String lastScreen = "none";
     private int lastHotbarSlot = -1;
@@ -58,6 +65,8 @@ public final class ActionRecorder {
         this.exportDirOverride = exportDirOverride;
         this.maxSteps = Math.max(1, maxSteps);
     }
+
+    public void setTelemetryRecorder(TelemetryRecorder telemetryRecorder) { this.telemetryRecorder = telemetryRecorder; }
 
     public void registerHooks() {
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
@@ -75,39 +84,86 @@ public final class ActionRecorder {
     public JsonObject handle(JsonObject args) {
         String action = JsonUtil.getString(args, "action", "status").toLowerCase(Locale.ROOT).trim();
         return switch (action) {
-            case "start" -> start(JsonUtil.getString(args, "name", "recorded_flow"));
+            case "start" -> start(
+                    QueryHelper.resolveStringAlias(args, "recorded_flow", "name", "session_id", "sessionId"),
+                    QueryHelper.resolveBoolAlias(args, false, "persist_to_file", "persistToFile"),
+                    QueryHelper.resolveStringAlias(args, "jsonl", "format")
+            );
             case "stop" -> stop(JsonUtil.getBool(args, "export", true));
             case "status" -> status();
             case "export_e2e", "export" -> exportE2e(JsonUtil.getString(args, "name", sessionName));
+            case "telemetry_start" -> {
+                TelemetryRecorder tr = this.telemetryRecorder;
+                if (tr == null) yield JsonUtil.error("TelemetryRecorder is not initialized.");
+                yield tr.start(
+                        QueryHelper.resolveStringAlias(args, "telemetry_" + System.currentTimeMillis(), "session_id", "sessionId", "name"),
+                        QueryHelper.resolveStringAlias(args, "jsonl", "format"),
+                        QueryHelper.resolveBoolAlias(args, false, "per_frame", "perFrame")
+                );
+            }
+            case "telemetry_stop" -> {
+                TelemetryRecorder tr = this.telemetryRecorder;
+                yield tr != null ? tr.stop() : JsonUtil.error("TelemetryRecorder is not initialized.");
+            }
+            case "telemetry_status" -> {
+                TelemetryRecorder tr = this.telemetryRecorder;
+                yield tr != null ? tr.status() : JsonUtil.error("TelemetryRecorder is not initialized.");
+            }
             default -> JsonUtil.error(
                     "Unknown record_actions action: '" + action + "'.",
-                    "Valid actions: start, stop, status, export_e2e."
+                    "Valid actions: start, stop, status, export_e2e, telemetry_start, telemetry_stop, telemetry_status."
             );
         };
     }
 
     public synchronized JsonObject start(String name) {
+        return start(name, false, "jsonl");
+    }
+
+    public synchronized JsonObject start(String name, boolean persist, String format) {
+        closeStepWriterLocked();
         steps.clear();
         sessionName = sanitizeFileName(name);
         startedAtMs = System.currentTimeMillis();
         truncated = false;
         droppedSteps = 0;
+        totalRecordedSteps = 0L;
         lastScreen = "none";
         lastHotbarSlot = -1;
         lastWaypoint = null;
+        this.persistToFile = persist;
+        if (persist) {
+            this.stepWriter = (exportDirOverride != null) ? new TelemetryWriter(exportDirOverride, sessionName, format, TelemetryWriter.DEFAULT_MAX_FILE_BYTES) : new TelemetryWriter(sessionName, format);
+        }
         recording = true;
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("recording", true);
         res.addProperty("name", sessionName);
-        res.addProperty("maxSteps", maxSteps);
+        res.addProperty("maxSteps", persist ? -1 : maxSteps);
+        res.addProperty("persist_to_file", persist);
+        if (this.stepWriter != null) {
+            res.addProperty("output_file", this.stepWriter.getOutputFile().toString());
+            res.addProperty("format", this.stepWriter.getFormat());
+        }
         return res;
+    }
+
+    private void closeStepWriterLocked() {
+        if (stepWriter != null) {
+            stepWriter.flush();
+            stepWriter.close();
+            stepWriter = null;
+        }
     }
 
     public synchronized JsonObject stop(boolean export) {
         boolean wasRecording = recording;
         recording = false;
+        String persistedPath = stepWriter != null ? stepWriter.getOutputFile().toString() : null;
+        closeStepWriterLocked();
         JsonObject res = buildSummaryJson();
+        if (persistedPath != null) res.addProperty("output_file", persistedPath);
         res.addProperty("wasRecording", wasRecording);
         if (export && !steps.isEmpty()) {
             ExportWriteResult writeRes = writeE2eSpec(sessionName, buildE2eSpec(sessionName));
@@ -149,6 +205,9 @@ public final class ActionRecorder {
         res.addProperty("stepCount", steps.size());
         res.addProperty("truncated", truncated);
         res.addProperty("droppedSteps", droppedSteps);
+        res.addProperty("total_recorded", totalRecordedSteps);
+        res.addProperty("persist_to_file", persistToFile);
+        if (stepWriter != null) res.addProperty("output_file", stepWriter.getOutputFile().toString());
         res.addProperty("maxSteps", maxSteps);
         res.addProperty("exportedPath", writeRes.path().toAbsolutePath().toString());
         res.add("spec", spec);
@@ -164,13 +223,32 @@ public final class ActionRecorder {
 
     private synchronized void addStep(String kind, JsonObject detail) {
         if (!recording) return;
+        JsonObject safeDetail = detail != null ? detail : new JsonObject();
+        if (!safeDetail.has("source")) {
+            String src = "chat_received".equals(kind) ? "mod" : (ActionSimulator.isAnyVirtualInputActive() ? "mcp" : "manual");
+            safeDetail.addProperty("source", src);
+        }
+        long elapsed = Math.max(0L, System.currentTimeMillis() - startedAtMs);
+        RecordedStep step = new RecordedStep(elapsed, kind, safeDetail);
+        totalRecordedSteps++;
+        if (persistToFile && stepWriter != null) {
+            if ("csv".equals(stepWriter.getFormat())) {
+                String line = elapsed + "," + TelemetryWriter.escapeCsv(kind) + "," + TelemetryWriter.escapeCsv(JsonUtil.getString(safeDetail, "source", "manual")) + "," + TelemetryWriter.escapeCsv(safeDetail.toString());
+                stepWriter.writeCsvRow("elapsed_ms,kind,source,detail", line);
+            } else {
+                stepWriter.writeJson(step.toJson());
+            }
+            if (steps.size() < maxSteps) {
+                steps.add(step);
+            }
+            return;
+        }
         if (steps.size() >= maxSteps) {
             truncated = true;
             droppedSteps++;
             return;
         }
-        long elapsed = Math.max(0L, System.currentTimeMillis() - startedAtMs);
-        steps.add(new RecordedStep(elapsed, kind, detail != null ? detail : new JsonObject()));
+        steps.add(step);
     }
 
     private void onClientTick(Minecraft mc) {
@@ -224,9 +302,12 @@ public final class ActionRecorder {
         res.addProperty("recording", recording);
         res.addProperty("name", sessionName);
         res.addProperty("stepCount", steps.size());
-        res.addProperty("maxSteps", maxSteps);
+        res.addProperty("maxSteps", persistToFile ? -1 : maxSteps);
         res.addProperty("truncated", truncated);
         res.addProperty("droppedSteps", droppedSteps);
+        res.addProperty("total_recorded", totalRecordedSteps);
+        res.addProperty("persist_to_file", persistToFile);
+        if (stepWriter != null) res.addProperty("output_file", stepWriter.getOutputFile().toString());
         JsonArray arr = new JsonArray();
         for (RecordedStep s : steps) {
             arr.add(s.toJson());

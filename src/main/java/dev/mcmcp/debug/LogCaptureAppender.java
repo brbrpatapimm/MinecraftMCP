@@ -3,6 +3,8 @@ package dev.mcmcp.debug;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.BufferIntegrity;
+import dev.mcmcp.core.QueryHelper;
+import java.util.ArrayList;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -61,6 +63,7 @@ public final class LogCaptureAppender extends AbstractAppender {
     private long nextId = 1L;
     private long bufferEpoch = 1L;
     private long evictedCount = 0L;
+    private long totalRecorded = 0L;
     private volatile boolean attached = false;
     private volatile SymbolResolver symbolResolver;
     private volatile ErrorFingerprinter errorFingerprinter;
@@ -138,6 +141,7 @@ public final class LogCaptureAppender extends AbstractAppender {
         LogEntry entry;
         synchronized (buffer) {
             long id = nextId++;
+            totalRecorded++;
             entry = new LogEntry(
                     id,
                     timestampMs,
@@ -191,24 +195,45 @@ public final class LogCaptureAppender extends AbstractAppender {
         return query(minLevel, loggerFilter, regexFilter, sinceId, limit, includeErrorsOnly, null);
     }
 
+    public JsonObject query(JsonObject args, String minLevel) {
+        String loggerFilter = QueryHelper.resolveStringAlias(args, "", "logger");
+        String regexFilter = QueryHelper.resolveStringAlias(args, "", "regex");
+        long sinceId = QueryHelper.resolveLongAlias(args, -1L, "sinceId", "since_id");
+        long sinceTs = QueryHelper.resolveLongAlias(args, 0L, "since_ts", "sinceTs");
+        Long expectedEpoch = QueryHelper.resolveNullableLongAlias(args, "expectedEpoch", "expected_epoch");
+        int safeLimit = QueryHelper.resolveMaxItems(args, 100, 2000);
+        boolean includeErrorsOnly = QueryHelper.resolveBoolAlias(args, false, "errorsOnly", "errors_only");
+        boolean hasCursor = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (args.has("cursor") && !args.get("cursor").isJsonNull()));
+        int offset = QueryHelper.resolveOffset(args);
+        boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
+        List<String> fields = QueryHelper.parseStringList(args, "fields");
+        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasCursor, includeErrorsOnly, expectedEpoch, compact, fields);
+    }
+
     public JsonObject query(String minLevel, String loggerFilter, String regexFilter, long sinceId, int limit, boolean includeErrorsOnly, Long expectedEpoch) {
-        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
+        return queryInternal(minLevel, loggerFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 100 : limit, 2000)), 0, false, includeErrorsOnly, expectedEpoch, false, List.of());
+    }
+
+    private JsonObject queryInternal(String minLevel, String loggerFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasCursor, boolean includeErrorsOnly, Long expectedEpoch, boolean compact, List<String> fields) {
         int minRank = levelRank(includeErrorsOnly ? "WARN" : minLevel);
         String loggerLower = (loggerFilter == null || loggerFilter.isBlank()) ? null : loggerFilter.toLowerCase(Locale.ROOT);
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
-
         JsonArray items = new JsonArray();
-        int totalMatched = 0;
+        int totalMatched;
+        int endIdx = 0;
+        long totalRec;
+        Long firstTs = null;
+        Long lastTs = null;
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
-
         synchronized (buffer) {
             snap = snapshotLocked();
+            totalRec = totalRecorded;
             gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            // Iterate newest-last in order, collect matching tail
-            Deque<LogEntry> matched = new ArrayDeque<>();
+            List<LogEntry> allMatched = new ArrayList<>();
             for (LogEntry e : buffer) {
                 if (e.id() <= sinceId) continue;
+                if (sinceTs > 0L && e.timestampMs() < sinceTs) continue;
                 if (levelRank(e.level()) < minRank) continue;
                 String formattedLogger = symbolResolver != null ? symbolResolver.formatClassName(e.logger()) : e.logger();
                 if (loggerLower != null && !e.logger().toLowerCase(Locale.ROOT).contains(loggerLower)
@@ -218,26 +243,42 @@ public final class LogCaptureAppender extends AbstractAppender {
                             || (e.throwable() != null && pattern.matcher(e.throwable()).find());
                     if (!hit) continue;
                 }
-                totalMatched++;
-                if (matched.size() >= safeLimit) {
-                    matched.removeFirst();
-                }
-                matched.addLast(e);
+                allMatched.add(e);
             }
-            for (LogEntry e : matched) {
-                JsonObject obj = e.toJson();
-                if (symbolResolver != null && e.logger() != null && !e.logger().isEmpty()) {
-                    obj.addProperty("logger", symbolResolver.formatClassName(e.logger()));
+            totalMatched = allMatched.size();
+            int startIdx = hasCursor ? Math.min(offset, totalMatched) : Math.max(0, totalMatched - safeLimit);
+            endIdx = Math.min(totalMatched, startIdx + safeLimit);
+            for (int i = startIdx; i < endIdx; i++) {
+                LogEntry e = allMatched.get(i);
+                if (firstTs == null) firstTs = e.timestampMs();
+                lastTs = e.timestampMs();
+                if (compact) {
+                    JsonObject obj = new JsonObject();
+                    obj.addProperty("id", e.id());
+                    obj.addProperty("timestampMs", e.timestampMs());
+                    obj.addProperty("level", e.level());
+                    obj.addProperty("message", e.message().length() > 160 ? e.message().substring(0, 160) + "..." : e.message());
+                    items.add(obj);
+                } else {
+                    JsonObject obj = e.toJson();
+                    if (symbolResolver != null && e.logger() != null && !e.logger().isEmpty()) {
+                        obj.addProperty("logger", symbolResolver.formatClassName(e.logger()));
+                    }
+                    items.add(obj);
                 }
-                items.add(obj);
             }
         }
-
+        if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
+        boolean truncated = hasCursor ? (endIdx < totalMatched) : (totalMatched > safeLimit || snap.evictedCount() > 0L);
+        String nextCursor = (hasCursor && endIdx < totalMatched)
+                ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
+                : (totalMatched > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("source", "live");
         res.addProperty("attached", attached);
         BufferIntegrity.attachMetadata(res, snap, gap);
+        QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
         res.addProperty("matched", totalMatched);
         res.addProperty("returned", items.size());
         res.add("entries", items);

@@ -27,6 +27,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -50,6 +51,85 @@ public final class ReflectionInspector {
 
     public SymbolResolver getSymbolResolver() {
         return symbolResolver;
+    }
+
+    private record JarMeta(String jarPath, long lastModifiedMs, long sizeBytes, String sha256Short) {}
+    private final Map<String, JarMeta> jarMetaCache = new ConcurrentHashMap<>();
+
+    private JarMeta resolveJarMeta(ModContainer mod) {
+        try {
+            if (mod == null) return null;
+            var origin = mod.getOrigin();
+            if (origin == null || origin.getKind() != net.fabricmc.loader.api.metadata.ModOrigin.Kind.PATH) return null;
+            var paths = origin.getPaths();
+            if (paths == null || paths.isEmpty()) return null;
+            java.nio.file.Path jar = paths.get(0);
+            if (jar == null || !java.nio.file.Files.isRegularFile(jar)) return null;
+            String key = jar.toAbsolutePath().normalize().toString();
+            long mtime = java.nio.file.Files.getLastModifiedTime(jar).toMillis();
+            long size = java.nio.file.Files.size(jar);
+            JarMeta cached = jarMetaCache.get(key);
+            if (cached != null && cached.lastModifiedMs() == mtime && cached.sizeBytes() == size) {
+                return cached;
+            }
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(jar)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            }
+            String hex = java.util.HexFormat.of().formatHex(md.digest()).substring(0, 12);
+            JarMeta meta = new JarMeta(key, mtime, size, hex);
+            jarMetaCache.put(key, meta);
+            return meta;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public JsonObject buildModBuildMetadata(String filterModId) {
+        String filterLower = (filterModId == null || filterModId.isBlank()) ? null : filterModId.toLowerCase(Locale.ROOT).trim();
+        JsonArray arr = new JsonArray();
+        FabricLoader.getInstance().getAllMods().stream()
+                .sorted(Comparator.comparing(m -> m.getMetadata().getId()))
+                .forEach(mod -> {
+                    ModMetadata meta = mod.getMetadata();
+                    String id = meta.getId();
+                    if (filterLower != null) {
+                        if (!id.toLowerCase(Locale.ROOT).contains(filterLower)) return;
+                    } else {
+                        // Exclude built-in/library noise by default; always include mcmcp and user/jar mods
+                        if ("java".equals(id) || "minecraft".equals(id) || "fabricloader".equals(id) || "mixinextras".equals(id)) return;
+                        if (id.startsWith("fabric-") || id.startsWith("org_") || id.startsWith("com_") || id.startsWith("io_")) return;
+                    }
+                    JarMeta jm = resolveJarMeta(mod);
+                    if (jm == null && !"mcmcp".equals(id) && filterLower == null) return;
+                    JsonObject o = new JsonObject();
+                    o.addProperty("id", id);
+                    o.addProperty("version", meta.getVersion().getFriendlyString());
+                    if (jm != null) {
+                        o.addProperty("jar_path", jm.jarPath());
+                        o.addProperty("last_modified_ms", jm.lastModifiedMs());
+                        o.addProperty("sha256_short", jm.sha256Short());
+                    }
+                    arr.add(o);
+                });
+        JsonObject out = new JsonObject();
+        out.add("mods", arr);
+        out.addProperty("count", arr.size());
+        FabricLoader.getInstance().getModContainer("mcmcp").ifPresent(self -> {
+            JarMeta jm = resolveJarMeta(self);
+            if (jm != null) {
+                JsonObject sObj = new JsonObject();
+                sObj.addProperty("id", "mcmcp");
+                sObj.addProperty("version", self.getMetadata().getVersion().getFriendlyString());
+                sObj.addProperty("jar_path", jm.jarPath());
+                sObj.addProperty("last_modified_ms", jm.lastModifiedMs());
+                sObj.addProperty("sha256_short", jm.sha256Short());
+                out.add("self", sObj);
+            }
+        });
+        return out;
     }
 
     public JsonObject listMods(String filter) {
@@ -78,6 +158,12 @@ public final class ReflectionInspector {
                     JsonArray origins = new JsonArray();
                     mod.getRootPaths().forEach(p -> origins.add(p.toString()));
                     o.add("rootPaths", origins);
+                    JarMeta jm = resolveJarMeta(mod);
+                    if (jm != null) {
+                        o.addProperty("jar_path", jm.jarPath());
+                        o.addProperty("last_modified_ms", jm.lastModifiedMs());
+                        o.addProperty("sha256_short", jm.sha256Short());
+                    }
                     mods.add(o);
                 });
 

@@ -215,14 +215,17 @@ class McpArchitectureHardeningTest {
         assertTrue(gapQuery.get("bufferGap").getAsBoolean());
         assertEquals("ring_overflow", gapQuery.get("gapReason").getAsString());
 
-        // Querying with wrong expectedEpoch must flag bufferGap=true (explicit_clear)
+        // Querying with future/mismatched expectedEpoch must flag bufferGap=true (epoch_mismatch)
         JsonObject epochMismatch = packets.query("ALL", null, null, 200L, 10, false, initialEpoch + 99);
         assertTrue(epochMismatch.get("bufferGap").getAsBoolean());
-        assertEquals("explicit_clear", epochMismatch.get("gapReason").getAsString());
+        assertEquals("epoch_mismatch", epochMismatch.get("gapReason").getAsString());
 
-        // Clearing bumps bufferEpoch
+        // Clearing bumps bufferEpoch; querying with the older epoch flags explicit_clear
         packets.clear();
         assertEquals(initialEpoch + 1, packets.getBufferSnapshot().bufferEpoch());
+        JsonObject clearedGap = packets.query("ALL", null, null, 0L, 10, false, initialEpoch);
+        assertTrue(clearedGap.get("bufferGap").getAsBoolean());
+        assertEquals("explicit_clear", clearedGap.get("gapReason").getAsString());
 
         // HudContextScanner + EventWaiter gap propagation (capacity floor is 20)
         MainThreadDispatcher dispatcher = new MainThreadDispatcher(5000);

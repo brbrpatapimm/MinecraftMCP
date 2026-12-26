@@ -27,7 +27,8 @@ public final class BufferIntegrity {
     public static GapReport evaluateGap(BufferSnapshot snap, long sinceId, Long expectedEpoch) {
         if (snap == null) return GapReport.NONE;
         if (expectedEpoch != null && expectedEpoch != snap.bufferEpoch()) {
-            return new GapReport(true, "explicit_clear", null, null);
+            String reason = expectedEpoch < snap.bufferEpoch() ? "explicit_clear" : "epoch_mismatch";
+            return new GapReport(true, reason, null, null);
         }
         if (sinceId < 0L) {
             return GapReport.NONE;

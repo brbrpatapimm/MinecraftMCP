@@ -6,6 +6,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import dev.mcmcp.core.BufferIntegrity;
+import dev.mcmcp.core.QueryHelper;
 import net.minecraft.network.protocol.Packet;
 
 import java.lang.reflect.Field;
@@ -67,6 +68,7 @@ public final class PacketInspector {
     private long nextId = 1L;
     private long bufferEpoch = 1L;
     private long evictedCount = 0L;
+    private long totalRecorded = 0L;
     private final AtomicBoolean captureEnabled = new AtomicBoolean(true);
     private final AtomicBoolean captureFields;
     private final ConcurrentHashMap<String, AtomicLong> countsByPacket = new ConcurrentHashMap<>();
@@ -200,6 +202,7 @@ public final class PacketInspector {
         PacketRecord rec;
         synchronized (buffer) {
             long id = nextId++;
+            totalRecorded++;
             rec = new PacketRecord(id, now, direction, packetTypeId, className, fields);
             while (buffer.size() >= maxEntries) {
                 buffer.removeFirst();
@@ -224,28 +227,65 @@ public final class PacketInspector {
         return query(directionFilter, nameFilter, regexFilter, sinceId, limit, includeFields, expectedEpoch, false);
     }
 
+    public JsonObject query(JsonObject args) {
+        String directionFilter = QueryHelper.resolveStringAlias(args, "ALL", "direction");
+        String nameFilter = QueryHelper.resolveStringAlias(args, "", "name");
+        String containsFilter = QueryHelper.resolveStringAlias(args, "", "contains");
+        String regexFilter = QueryHelper.resolveStringAlias(args, "", "regex");
+        List<String> types = QueryHelper.parseStringList(args, "types", "include_types");
+        List<String> excludeTypes = QueryHelper.parseStringList(args, "exclude_types", "excludeTypes");
+        long sinceId = QueryHelper.resolveLongAlias(args, -1L, "sinceId", "since_id");
+        long sinceMs = QueryHelper.resolveLongAlias(args, 0L, "since_ms", "sinceMs");
+        Long expectedEpoch = QueryHelper.resolveNullableLongAlias(args, "expectedEpoch", "expected_epoch");
+        int safeLimit = QueryHelper.resolveMaxItems(args, 80, 2000);
+        boolean includeFields = QueryHelper.resolveBoolAlias(args, true, "includeFields", "include_fields");
+        boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
+        boolean summaryOnly = QueryHelper.resolveBoolAlias(args, false, "summary_only", "summaryOnly");
+        boolean hasCursor = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (args.has("cursor") && !args.get("cursor").isJsonNull()));
+        int offset = QueryHelper.resolveOffset(args);
+        List<String> fields = QueryHelper.parseStringList(args, "fields");
+        return queryInternal(directionFilter, nameFilter, containsFilter, regexFilter, types, excludeTypes, sinceId, sinceMs, safeLimit, offset, hasCursor, includeFields, expectedEpoch, compact, summaryOnly, fields);
+    }
+
     public JsonObject query(String directionFilter, String nameFilter, String regexFilter, long sinceId, int limit, boolean includeFields, Long expectedEpoch, boolean compact) {
-        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 300));
-        String dirUpper = (directionFilter == null || directionFilter.isBlank()) ? null : directionFilter.toUpperCase(Locale.ROOT);
-        String nameLower = (nameFilter == null || nameFilter.isBlank()) ? null : nameFilter.toLowerCase(Locale.ROOT);
+        return queryInternal(directionFilter, nameFilter, "", regexFilter, List.of(), List.of(), sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 50 : limit, 2000)), 0, false, includeFields, expectedEpoch, compact, false, List.of());
+    }
+
+    private JsonObject queryInternal(String directionFilter, String nameFilter, String containsFilter, String regexFilter, List<String> types, List<String> excludeTypes, long sinceId, long sinceMs, int safeLimit, int offset, boolean hasCursor, boolean includeFields, Long expectedEpoch, boolean compact, boolean summaryOnly, List<String> fields) {
+        String dirUpper = (directionFilter == null || directionFilter.isBlank()) ? null : directionFilter.toUpperCase(Locale.ROOT).trim();
+        String nameLower = (nameFilter == null || nameFilter.isBlank()) ? null : nameFilter.toLowerCase(Locale.ROOT).trim();
+        String containsLower = (containsFilter == null || containsFilter.isBlank()) ? null : containsFilter.toLowerCase(Locale.ROOT).trim();
+        List<String> typesLower = types.stream().map(t -> t.toLowerCase(Locale.ROOT)).toList();
+        List<String> exclLower = excludeTypes.stream().map(t -> t.toLowerCase(Locale.ROOT)).toList();
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
 
         JsonArray items = new JsonArray();
-        int matchedCount = 0;
+        Map<String, Long> summaryCounts = new HashMap<>();
+        int matchedCount;
+        long totalRec;
+        Long firstTs = null;
+        Long lastTs = null;
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
 
         synchronized (buffer) {
             snap = snapshotLocked();
+            totalRec = totalRecorded;
             gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            Deque<PacketRecord> matched = new ArrayDeque<>();
+            List<PacketRecord> allMatched = new ArrayList<>();
             for (PacketRecord rec : buffer) {
                 if (rec.id() <= sinceId) continue;
+                if (sinceMs > 0L && rec.timestampMs() < sinceMs) continue;
                 if (dirUpper != null && !dirUpper.equals("ALL") && !rec.direction().equals(dirUpper)) continue;
-                if (nameLower != null
-                        && !rec.packetId().toLowerCase(Locale.ROOT).contains(nameLower)
-                        && !rec.className().toLowerCase(Locale.ROOT).contains(nameLower)) {
-                    continue;
+                String pidLower = rec.packetId().toLowerCase(Locale.ROOT);
+                String clsLower = rec.className().toLowerCase(Locale.ROOT);
+                if (nameLower != null && !pidLower.contains(nameLower) && !clsLower.contains(nameLower)) continue;
+                if (!typesLower.isEmpty() && typesLower.stream().noneMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
+                if (!exclLower.isEmpty() && exclLower.stream().anyMatch(t -> pidLower.contains(t) || clsLower.contains(t))) continue;
+                if (containsLower != null) {
+                    boolean hit = pidLower.contains(containsLower) || clsLower.contains(containsLower)
+                            || (rec.fields() != null && rec.fields().toString().toLowerCase(Locale.ROOT).contains(containsLower));
+                    if (!hit) continue;
                 }
                 if (pattern != null) {
                     boolean hit = pattern.matcher(rec.packetId()).find()
@@ -253,27 +293,62 @@ public final class PacketInspector {
                             || (rec.fields() != null && pattern.matcher(rec.fields().toString()).find());
                     if (!hit) continue;
                 }
-                matchedCount++;
-                if (matched.size() >= safeLimit) {
-                    matched.removeFirst();
+                allMatched.add(rec);
+                if (firstTs == null) firstTs = rec.timestampMs();
+                lastTs = rec.timestampMs();
+                if (summaryOnly) {
+                    summaryCounts.merge(rec.direction() + ":" + rec.packetId(), 1L, Long::sum);
                 }
-                matched.addLast(rec);
             }
-            for (PacketRecord rec : matched) {
-                items.add(rec.toJson(includeFields, compact));
+            matchedCount = allMatched.size();
+            if (!summaryOnly) {
+                int startIdx = hasCursor ? Math.min(offset, matchedCount) : Math.max(0, matchedCount - safeLimit);
+                int endIdx = Math.min(matchedCount, startIdx + safeLimit);
+                for (int i = startIdx; i < endIdx; i++) {
+                    items.add(allMatched.get(i).toJson(includeFields, compact));
+                }
+                if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
+                boolean truncated = hasCursor ? (endIdx < matchedCount) : (matchedCount > safeLimit || snap.evictedCount() > 0L);
+                String nextCursor = (hasCursor && endIdx < matchedCount)
+                        ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
+                        : (matchedCount > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
+
+                JsonObject res = new JsonObject();
+                res.addProperty("ok", true);
+                res.addProperty("captureEnabled", captureEnabled.get());
+                res.addProperty("captureFieldsEnabled", captureFields.get());
+                BufferIntegrity.attachMetadata(res, snap, gap);
+                QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
+                res.addProperty("totalInbound", totalInbound.get());
+                res.addProperty("totalOutbound", totalOutbound.get());
+                res.addProperty("matched", matchedCount);
+                res.addProperty("returned", items.size());
+                res.add("packets", items);
+                return res;
             }
         }
 
+        double spanSec = (firstTs != null && lastTs != null && lastTs > firstTs) ? Math.max(0.05, (lastTs - firstTs) / 1000.0) : 1.0;
+        JsonArray summaryArr = new JsonArray();
+        summaryCounts.entrySet().stream()
+                .sorted(Comparator.comparingLong((Map.Entry<String, Long> e) -> e.getValue()).reversed())
+                .limit(safeLimit)
+                .forEach(e -> {
+                    JsonObject row = new JsonObject();
+                    row.addProperty("packet", e.getKey());
+                    row.addProperty("count", e.getValue());
+                    row.addProperty("per_sec", Math.round((e.getValue() / spanSec) * 100.0) / 100.0);
+                    summaryArr.add(row);
+                });
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
-        res.addProperty("captureEnabled", captureEnabled.get());
-        res.addProperty("captureFieldsEnabled", captureFields.get());
+        res.addProperty("summary_only", true);
+        res.addProperty("window_sec", Math.round(spanSec * 100.0) / 100.0);
         BufferIntegrity.attachMetadata(res, snap, gap);
-        res.addProperty("totalInbound", totalInbound.get());
-        res.addProperty("totalOutbound", totalOutbound.get());
+        QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), summaryArr.size(), summaryCounts.size() > safeLimit, null, firstTs, lastTs);
         res.addProperty("matched", matchedCount);
-        res.addProperty("returned", items.size());
-        res.add("packets", items);
+        res.addProperty("returned", summaryArr.size());
+        res.add("summary", summaryArr);
         return res;
     }
 

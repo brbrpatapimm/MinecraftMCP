@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntSupplier;
 
 public final class VisualOverlayRenderer {
-    public enum ShapeType { BOX, LINE, ARROW, POINT, TEXT3D }
+    public enum ShapeType { BOX, LINE, ARROW, POINT, TEXT3D, CROSSHAIR_LINE, ENTITY_BOX }
 
     public record ShapeOverlay(
             String id,
@@ -52,6 +52,10 @@ public final class VisualOverlayRenderer {
     private final McpConfig config;
     private final SafetyGuard safetyGuard;
     private final IntSupplier activeScriptCountSupplier;
+    private volatile boolean perfHudEnabled = false;
+    private volatile float lastYawSample = Float.NaN;
+    private volatile long lastYawSampleMs = 0L;
+    private volatile float lastYawVel = 0f;
 
     public VisualOverlayRenderer(McpConfig config, SafetyGuard safetyGuard, IntSupplier activeScriptCountSupplier) {
         this.config = config;
@@ -82,6 +86,13 @@ public final class VisualOverlayRenderer {
         float width = JsonUtil.getFloat(args, "width", 2.0f);
         boolean alwaysOnTop = JsonUtil.getBool(args, "alwaysOnTop", true);
 
+        if ("PERF_HUD".equals(typeStr)) {
+            perfHudEnabled = JsonUtil.getBool(args, "enabled", true);
+            JsonObject res = JsonUtil.ok("Perf HUD overlay updated");
+            res.addProperty("kind", "perf_hud");
+            res.addProperty("enabled", perfHudEnabled);
+            return res;
+        }
         if ("HUD".equals(typeStr) || "HUD_TEXT".equals(typeStr)) {
             String text = JsonUtil.getString(args, "text", "");
             hudLines.put(id, new HudEntry(id, text, color, expiresAt));
@@ -97,6 +108,8 @@ public final class VisualOverlayRenderer {
             case "ARROW" -> ShapeType.ARROW;
             case "POINT" -> ShapeType.POINT;
             case "TEXT", "LABEL", "TEXT3D" -> ShapeType.TEXT3D;
+            case "CROSSHAIR_LINE" -> ShapeType.CROSSHAIR_LINE;
+            case "ENTITY_BOX" -> ShapeType.ENTITY_BOX;
             default -> null;
         };
         if (type == null) {
@@ -138,6 +151,7 @@ public final class VisualOverlayRenderer {
         int total = shapes.size() + hudLines.size();
         shapes.clear();
         hudLines.clear();
+        perfHudEnabled = false;
         JsonObject res = JsonUtil.ok("Cleared all overlays");
         res.addProperty("cleared", total);
         return res;
@@ -201,6 +215,13 @@ public final class VisualOverlayRenderer {
                     }
                     case LINE -> Gizmos.line(new Vec3(s.x1(), s.y1(), s.z1()), new Vec3(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
                     case ARROW -> Gizmos.arrow(new Vec3(s.x1(), s.y1(), s.z1()), new Vec3(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
+                    case CROSSHAIR_LINE -> Gizmos.line(mc.player != null ? mc.player.getEyePosition(1.0f).add(mc.player.getViewVector(1.0f).scale(0.5)) : new Vec3(s.x1(), s.y1(), s.z1()), new Vec3(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
+                    case ENTITY_BOX -> {
+                        int eid = (int) Math.round(s.x1());
+                        net.minecraft.world.entity.Entity ent = mc.level != null ? mc.level.getEntity(eid) : null;
+                        AABB box = ent != null ? ent.getBoundingBox() : new AABB(s.x1(), s.y1(), s.z1(), s.x2(), s.y2(), s.z2());
+                        yield Gizmos.cuboid(box, GizmoStyle.strokeAndFill(s.argbColor(), s.width(), s.fillColor()));
+                    }
                     case POINT -> Gizmos.point(new Vec3(s.x1(), s.y1(), s.z1()), s.argbColor(), Math.max(4.0f, s.width() * 3.0f));
                     case TEXT3D -> Gizmos.billboardText(
                             s.text().isEmpty() ? s.id() : s.text(),
@@ -217,13 +238,27 @@ public final class VisualOverlayRenderer {
     }
 
     private void renderHud(GuiGraphics graphics, DeltaTracker deltaTracker) {
-        if (hudLines.isEmpty()) return;
+        if (hudLines.isEmpty() && !perfHudEnabled) return;
         Minecraft mc = Minecraft.getInstance();
         if (mc.font == null || mc.options.hideGui) return;
         pruneExpired();
-        if (hudLines.isEmpty()) return;
+        if (hudLines.isEmpty() && !perfHudEnabled) return;
 
         int y = 20;
+        if (perfHudEnabled && mc.player != null) {
+            long nowMs = System.currentTimeMillis();
+            float yaw = mc.player.getYRot();
+            if (!Float.isNaN(lastYawSample) && nowMs > lastYawSampleMs) {
+                lastYawVel = net.minecraft.util.Mth.wrapDegrees(yaw - lastYawSample) * (1000f / (nowMs - lastYawSampleMs));
+            }
+            lastYawSample = yaw;
+            lastYawSampleMs = nowMs;
+            String perf = String.format(java.util.Locale.ROOT, "FPS:%d yaw_vel:%.1f/s", mc.getFps(), lastYawVel);
+            int pw = mc.font.width(perf);
+            graphics.fill(4, y - 2, 4 + pw + 8, y + 10, 0x880B0F17);
+            graphics.drawString(mc.font, perf, 8, y, 0xFF00E5FF, true);
+            y += 12;
+        }
         List<HudEntry> entries = new ArrayList<>(hudLines.values());
         for (HudEntry h : entries) {
             if (h.text() == null || h.text().isEmpty()) continue;

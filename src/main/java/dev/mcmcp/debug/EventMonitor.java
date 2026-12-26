@@ -3,6 +3,11 @@ package dev.mcmcp.debug;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.BufferIntegrity;
+import dev.mcmcp.core.QueryHelper;
+import dev.mcmcp.core.TelemetryWriter;
+import dev.mcmcp.core.TextNormalizer;
+import java.util.ArrayList;
+import java.util.List;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -41,12 +46,17 @@ public final class EventMonitor {
     private long nextId = 1L;
     private long bufferEpoch = 1L;
     private long evictedCount = 0L;
+    private long totalRecorded = 0L;
+    private volatile TelemetryWriter telemetryWriter = null;
+    private volatile SymbolResolver symbolResolver = null;
 
     private volatile String lastScreenClass = null;
     private volatile String lastScreenTitle = null;
     private String lastDimension = null;
     private float lastHealth = -1f;
     private boolean lastDead = false;
+
+    public void setSymbolResolver(SymbolResolver symbolResolver) { this.symbolResolver = symbolResolver; }
 
     public EventMonitor(int maxEntries) {
         this.maxEntries = Math.max(200, maxEntries);
@@ -117,11 +127,18 @@ public final class EventMonitor {
         String screenClass = screen != null ? screen.getClass().getName() : null;
         if (!Objects.equals(screenClass, lastScreenClass)) {
             JsonObject data = new JsonObject();
-            data.addProperty("previous", lastScreenClass);
-            data.addProperty("current", screenClass);
+            SymbolResolver sr = this.symbolResolver;
+            String curReadable = (screenClass != null && sr != null) ? sr.formatClassName(screenClass) : screenClass;
+            String prevReadable = (lastScreenClass != null && sr != null) ? sr.formatClassName(lastScreenClass) : lastScreenClass;
+            data.addProperty("previous", prevReadable);
+            data.addProperty("current", curReadable);
+            data.addProperty("screen_class", curReadable);
+            data.addProperty("screen_class_raw", screenClass);
             String screenTitle = screen != null ? screen.getTitle().getString() : null;
             if (screenTitle != null) {
-                data.addProperty("title", screenTitle);
+                data.addProperty("title", TextNormalizer.stripFormatting(screenTitle));
+                data.addProperty("title_raw", screenTitle);
+                data.addProperty("title_normalized", TextNormalizer.normalize(screenTitle));
             }
             emit("screen_change", data);
             lastScreenClass = screenClass;
@@ -161,17 +178,61 @@ public final class EventMonitor {
         }
     }
 
+    public synchronized JsonObject configurePersistence(boolean enabled, String format, String sessionId) {
+        stopPersistence();
+        if (enabled) {
+            this.telemetryWriter = new TelemetryWriter(sessionId, format);
+        }
+        return getPersistenceStatus();
+    }
+
+    public synchronized void stopPersistence() {
+        TelemetryWriter w = this.telemetryWriter;
+        if (w != null) {
+            w.flush();
+            w.close();
+            this.telemetryWriter = null;
+        }
+    }
+
+    public JsonObject getPersistenceStatus() {
+        TelemetryWriter w = this.telemetryWriter;
+        JsonObject out = new JsonObject();
+        out.addProperty("persist_to_file", w != null);
+        if (w != null) {
+            out.addProperty("output_file", w.getOutputFile().toString());
+            out.addProperty("format", w.getFormat());
+            out.addProperty("session_id", w.getSessionId());
+            out.addProperty("written_count", w.getWrittenCount());
+            out.addProperty("dropped_count", w.getDroppedCount());
+        }
+        return out;
+    }
+
     public void emit(String type, JsonObject data) {
         long now = System.currentTimeMillis();
         JsonObject safeData = data != null ? data : new JsonObject();
+        ClientEvent ev;
         synchronized (buffer) {
             long id = nextId++;
-            ClientEvent ev = new ClientEvent(id, now, type, safeData);
+            totalRecorded++;
+            ev = new ClientEvent(id, now, type, safeData);
             while (buffer.size() >= maxEntries) {
                 buffer.removeFirst();
                 evictedCount++;
             }
             buffer.addLast(ev);
+        }
+        TelemetryWriter w = this.telemetryWriter;
+        if (w != null) {
+            if ("csv".equals(w.getFormat())) {
+                String line = ev.id() + "," + ev.timestampMs() + ","
+                        + TelemetryWriter.escapeCsv(ev.type()) + ","
+                        + TelemetryWriter.escapeCsv(ev.data().toString());
+                w.writeCsvRow("id,timestamp_ms,type,data", line);
+            } else {
+                w.writeJson(ev.toJson());
+            }
         }
     }
 
@@ -184,42 +245,79 @@ public final class EventMonitor {
         return query(typeFilter, regexFilter, sinceId, limit, null);
     }
 
+    public JsonObject query(JsonObject args) {
+        String typeFilter = QueryHelper.resolveStringAlias(args, "", "type", "event_type", "eventType");
+        String regexFilter = QueryHelper.resolveStringAlias(args, "", "regex");
+        long sinceId = QueryHelper.resolveLongAlias(args, -1L, "sinceId", "since_id");
+        long sinceTs = QueryHelper.resolveLongAlias(args, 0L, "since_ts", "sinceTs");
+        Long expectedEpoch = QueryHelper.resolveNullableLongAlias(args, "expectedEpoch", "expected_epoch");
+        int safeLimit = QueryHelper.resolveMaxItems(args, 200, 2000);
+        boolean hasCursor = args != null && ((args.has("offset") && !args.get("offset").isJsonNull()) || (args.has("cursor") && !args.get("cursor").isJsonNull()));
+        int offset = QueryHelper.resolveOffset(args);
+        boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
+        List<String> fields = QueryHelper.parseStringList(args, "fields");
+        return queryInternal(typeFilter, regexFilter, sinceId, sinceTs, safeLimit, offset, hasCursor, expectedEpoch, compact, fields);
+    }
+
     public JsonObject query(String typeFilter, String regexFilter, long sinceId, int limit, Long expectedEpoch) {
-        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 300));
+        return queryInternal(typeFilter, regexFilter, sinceId, 0L, Math.max(1, Math.min(limit <= 0 ? 50 : limit, 2000)), 0, false, expectedEpoch, false, List.of());
+    }
+
+    private JsonObject queryInternal(String typeFilter, String regexFilter, long sinceId, long sinceTs, int safeLimit, int offset, boolean hasCursor, Long expectedEpoch, boolean compact, List<String> fields) {
         String typeLower = (typeFilter == null || typeFilter.isBlank()) ? null : typeFilter.toLowerCase(Locale.ROOT);
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
-
         JsonArray items = new JsonArray();
-        int matchedCount = 0;
+        int matchedCount;
+        long totalRec;
+        Long firstTs = null;
+        Long lastTs = null;
         BufferIntegrity.BufferSnapshot snap;
         BufferIntegrity.GapReport gap;
-
         synchronized (buffer) {
             snap = snapshotLocked();
+            totalRec = totalRecorded;
             gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
-            Deque<ClientEvent> matched = new ArrayDeque<>();
+            List<ClientEvent> allMatched = new ArrayList<>();
             for (ClientEvent ev : buffer) {
                 if (ev.id() <= sinceId) continue;
+                if (sinceTs > 0L && ev.timestampMs() < sinceTs) continue;
                 if (typeLower != null && !ev.type().toLowerCase(Locale.ROOT).contains(typeLower)) continue;
                 if (pattern != null && !pattern.matcher(ev.data().toString()).find() && !pattern.matcher(ev.type()).find()) continue;
-                matchedCount++;
-                if (matched.size() >= safeLimit) {
-                    matched.removeFirst();
+                allMatched.add(ev);
+            }
+            matchedCount = allMatched.size();
+            int startIdx = hasCursor ? Math.min(offset, matchedCount) : Math.max(0, matchedCount - safeLimit);
+            int endIdx = Math.min(matchedCount, startIdx + safeLimit);
+            for (int i = startIdx; i < endIdx; i++) {
+                ClientEvent ev = allMatched.get(i);
+                if (firstTs == null) firstTs = ev.timestampMs();
+                lastTs = ev.timestampMs();
+                if (compact) {
+                    JsonObject o = new JsonObject();
+                    o.addProperty("id", ev.id());
+                    o.addProperty("timestampMs", ev.timestampMs());
+                    o.addProperty("type", ev.type());
+                    items.add(o);
+                } else {
+                    items.add(ev.toJson());
                 }
-                matched.addLast(ev);
             }
-            for (ClientEvent ev : matched) {
-                items.add(ev.toJson());
-            }
+            if (!fields.isEmpty()) items = QueryHelper.projectArray(items, fields);
+            boolean truncated = hasCursor ? (endIdx < matchedCount) : (matchedCount > safeLimit || snap.evictedCount() > 0L);
+            String nextCursor = (hasCursor && endIdx < matchedCount)
+                    ? QueryHelper.makeCursor(snap.bufferEpoch(), endIdx)
+                    : (matchedCount > safeLimit ? QueryHelper.makeCursor(snap.bufferEpoch(), safeLimit) : null);
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            BufferIntegrity.attachMetadata(res, snap, gap);
+            QueryHelper.attachTruncationMetadata(res, totalRec, snap.evictedCount(), items.size(), truncated, nextCursor, firstTs, lastTs);
+            res.addProperty("matched", matchedCount);
+            res.addProperty("returned", items.size());
+            TelemetryWriter w = this.telemetryWriter;
+            if (w != null) res.addProperty("output_file", w.getOutputFile().toString());
+            res.add("events", items);
+            return res;
         }
-
-        JsonObject res = new JsonObject();
-        res.addProperty("ok", true);
-        BufferIntegrity.attachMetadata(res, snap, gap);
-        res.addProperty("matched", matchedCount);
-        res.addProperty("returned", items.size());
-        res.add("events", items);
-        return res;
     }
 
     public String getLastScreenClass() {

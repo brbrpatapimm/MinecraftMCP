@@ -3,6 +3,7 @@ package dev.mcmcp.debug;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
+import dev.mcmcp.core.QueryHelper;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
@@ -27,7 +28,9 @@ public final class RegistryInspector {
         }
         String namespace = JsonUtil.getString(args, "namespace", "").toLowerCase(Locale.ROOT).trim();
         String query = JsonUtil.getString(args, "query", "").toLowerCase(Locale.ROOT).trim();
-        int limit = Math.max(1, Math.min(JsonUtil.getInt(args, "limit", 100), 500));
+        int limit = QueryHelper.resolveMaxItems(args, 100, 1000);
+        int offset = QueryHelper.resolveOffset(args);
+        boolean compact = QueryHelper.resolveBoolAlias(args, false, "compact");
 
         Map<String, Registry<?>> map = new LinkedHashMap<>();
         map.put("block", BuiltInRegistries.BLOCK);
@@ -70,10 +73,14 @@ public final class RegistryInspector {
         ids.sort(Comparator.naturalOrder());
 
         JsonArray arr = new JsonArray();
-        int cap = Math.min(ids.size(), limit);
-        for (int i = 0; i < cap; i++) {
-            arr.add(ids.get(i));
+        int startIdx = Math.min(offset, ids.size());
+        int endIdx = Math.min(ids.size(), startIdx + limit);
+        for (int i = startIdx; i < endIdx; i++) {
+            String fullId = ids.get(i);
+            arr.add(compact && fullId.startsWith("minecraft:") ? fullId.substring("minecraft:".length()) : fullId);
         }
+        boolean truncated = endIdx < ids.size();
+        String nextCursor = truncated ? QueryHelper.makeCursor(1L, endIdx) : null;
 
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
@@ -81,6 +88,9 @@ public final class RegistryInspector {
         res.addProperty("totalInRegistry", target.size());
         res.addProperty("matched", ids.size());
         res.addProperty("returned", arr.size());
+        res.addProperty("returned_count", arr.size());
+        res.addProperty("truncated", truncated);
+        if (nextCursor != null) res.addProperty("next_cursor", nextCursor);
         res.add("ids", arr);
         return res;
     }

@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.action.LocalPathfinder;
 import dev.mcmcp.core.JsonUtil;
+import dev.mcmcp.core.QueryHelper;
 import dev.mcmcp.core.MainThreadDispatcher;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -358,7 +359,16 @@ public final class WorldScanner {
             res.addProperty("radius", radius);
             res.addProperty("scanned", scanned);
             res.addProperty("totalMatched", matched);
+            java.util.List<String> sbFields = QueryHelper.parseStringList(args, "fields");
+            if (QueryHelper.resolveBoolAlias(args, false, "compact") && sbFields.isEmpty()) {
+                sbFields = java.util.List.of("id", "x", "y", "z");
+            }
+            if (!sbFields.isEmpty()) blocks = QueryHelper.projectArray(blocks, sbFields);
+            boolean sbTrunc = matched > blocks.size();
             res.addProperty("returned", blocks.size());
+            res.addProperty("returned_count", blocks.size());
+            res.addProperty("truncated", sbTrunc);
+            if (sbTrunc) res.addProperty("next_cursor", QueryHelper.makeCursor(1L, blocks.size()));
             res.add("blockCounts", summary);
             res.add("blocks", blocks);
             return res;

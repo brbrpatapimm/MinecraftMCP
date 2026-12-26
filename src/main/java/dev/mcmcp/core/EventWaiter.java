@@ -72,11 +72,13 @@ public final class EventWaiter {
         return switch (event) {
             case "chat_match" -> waitForChat(filter, useRegex, sinceSeq, expectedEpoch, timeoutMs, t0);
             case "packet_seen" -> waitForPacket(filter, JsonUtil.getString(args, "direction", ""), sinceSeq, expectedEpoch, timeoutMs, t0);
-            case "gui_open" -> waitForGui(true, filter, timeoutMs, t0);
-            case "gui_close" -> waitForGui(false, filter, timeoutMs, t0);
+            case "gui_open", "screen_opened" -> waitForGui(true, filter, timeoutMs, t0);
+            case "gui_close", "screen_closed" -> waitForGui(false, filter, timeoutMs, t0);
+            case "actionbar_matches" -> waitForActionbarMatch(filter, useRegex, timeoutMs, t0);
+            case "teleport_detected" -> waitForTeleport(JsonUtil.getDouble(args, "minDistance", 8.0), timeoutMs, t0);
             case "move_done" -> waitForMoveDone(moveId, timeoutMs, t0);
             case "world_change" -> waitForWorldChange(timeoutMs, t0);
-            default -> JsonUtil.error("Unknown wait_for event: '" + event + "'.", "Valid events: gui_open, gui_close, chat_match, packet_seen, move_done, world_change.");
+            default -> JsonUtil.error("Unknown wait_for event: '" + event + "'.", "Valid events: gui_open, screen_opened, gui_close, screen_closed, chat_match, actionbar_matches, packet_seen, teleport_detected, move_done, world_change.");
         };
     }
 
@@ -277,6 +279,82 @@ public final class EventWaiter {
         res.addProperty("event", event);
         res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
         return res;
+    }
+
+    private JsonObject waitForActionbarMatch(String filter, boolean useRegex, int timeoutMs, long t0) {
+        Pattern pat;
+        try {
+            pat = (useRegex && !filter.isEmpty()) ? Pattern.compile(filter, Pattern.CASE_INSENSITIVE) : null;
+        } catch (Exception badRegex) {
+            return JsonUtil.error("Invalid regex filter: " + badRegex.getMessage());
+        }
+        String normFilter = TextNormalizer.normalize(filter);
+        long startTs = hudScanner != null ? hudScanner.getLastOverlayTimestampMs() : 0L;
+        long deadline = t0 + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (safetyGuard.isKillSwitchActive()) return abortedResult("actionbar_matches", t0);
+            if (hudScanner != null) {
+                long ts = hudScanner.getLastOverlayTimestampMs();
+                String raw = hudScanner.getLastOverlayRaw();
+                String norm = TextNormalizer.normalize(raw);
+                String plain = hudScanner.getLastOverlayText();
+                if (ts > startTs && !norm.isEmpty()) {
+                    boolean match = normFilter.isEmpty()
+                            || (pat != null ? (pat.matcher(plain).find() || pat.matcher(norm).find()) : norm.contains(normFilter));
+                    if (match) {
+                        JsonObject data = new JsonObject();
+                        data.addProperty("actionbar", plain);
+                        data.addProperty("actionbar_raw", raw);
+                        data.addProperty("actionbar_normalized", norm);
+                        data.addProperty("actionbar_age_ms", Math.max(0L, System.currentTimeMillis() - ts));
+                        return matchedResult("actionbar_matches", t0, data);
+                    }
+                }
+            }
+            if (!sleepStep(deadline)) break;
+        }
+        return timeoutResult("actionbar_matches", timeoutMs, t0);
+    }
+
+    private record PosSnapshot(boolean valid, double x, double y, double z, int levelId) {}
+
+    private PosSnapshot readPosSnapshot() {
+        return dispatcher.call(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null) return new PosSnapshot(false, 0, 0, 0, 0);
+            return new PosSnapshot(true, mc.player.getX(), mc.player.getY(), mc.player.getZ(), System.identityHashCode(mc.level));
+        });
+    }
+
+    private JsonObject waitForTeleport(double minDistance, int timeoutMs, long t0) {
+        double threshold = Math.max(2.0, minDistance);
+        PosSnapshot prev = readPosSnapshot();
+        long deadline = t0 + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (safetyGuard.isKillSwitchActive()) return abortedResult("teleport_detected", t0);
+            PosSnapshot cur = readPosSnapshot();
+            if (prev.valid() && cur.valid()) {
+                double dx = cur.x() - prev.x();
+                double dy = cur.y() - prev.y();
+                double dz = cur.z() - prev.z();
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                if (cur.levelId() != prev.levelId() || dist >= threshold) {
+                    JsonObject data = new JsonObject();
+                    data.addProperty("distance", JsonUtil.round3(dist));
+                    data.addProperty("level_swapped", cur.levelId() != prev.levelId());
+                    data.addProperty("fromX", JsonUtil.round3(prev.x()));
+                    data.addProperty("fromY", JsonUtil.round3(prev.y()));
+                    data.addProperty("fromZ", JsonUtil.round3(prev.z()));
+                    data.addProperty("toX", JsonUtil.round3(cur.x()));
+                    data.addProperty("toY", JsonUtil.round3(cur.y()));
+                    data.addProperty("toZ", JsonUtil.round3(cur.z()));
+                    return matchedResult("teleport_detected", t0, data);
+                }
+            }
+            prev = cur;
+            if (!sleepStep(deadline)) break;
+        }
+        return timeoutResult("teleport_detected", timeoutMs, t0);
     }
 
     private JsonObject waitForWorldChange(int timeoutMs, long t0) {

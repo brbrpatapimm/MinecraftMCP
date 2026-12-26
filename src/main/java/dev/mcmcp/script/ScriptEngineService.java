@@ -8,6 +8,7 @@ import com.google.gson.JsonPrimitive;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
+import dev.mcmcp.core.TelemetryWriter;
 import dev.mcmcp.debug.EventMonitor;
 import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
@@ -258,6 +259,73 @@ public final class ScriptEngineService {
         }
     }
 
+    public static final class TelemetryBridge {
+        private final PersistentScript owner;
+
+        TelemetryBridge(PersistentScript owner) {
+            this.owner = owner;
+        }
+
+        private TelemetryWriter ensureWriter(String format) {
+            if (owner == null) return null;
+            synchronized (owner) {
+                if (owner.telemetryWriter == null) {
+                    owner.telemetryWriter = new TelemetryWriter(owner.id, format);
+                }
+                return owner.telemetryWriter;
+            }
+        }
+
+        public boolean write(Object value) {
+            TelemetryWriter w = ensureWriter("jsonl");
+            if (w == null) return false;
+            JsonElement el = toJson(value, 0);
+            JsonObject obj;
+            if (el != null && el.isJsonObject()) {
+                obj = el.getAsJsonObject();
+            } else {
+                obj = new JsonObject();
+                obj.addProperty("timestamp_ms", System.currentTimeMillis());
+                obj.add("value", el != null ? el : JsonNull.INSTANCE);
+            }
+            if (!obj.has("timestamp_ms")) {
+                obj.addProperty("timestamp_ms", System.currentTimeMillis());
+            }
+            boolean ok = w.writeJson(obj);
+            if (!ok) owner.droppedEvents = w.getDroppedCount();
+            return ok;
+        }
+
+        public boolean writeLine(String line) {
+            TelemetryWriter w = ensureWriter("jsonl");
+            if (w == null) return false;
+            boolean ok = w.writeLine(line);
+            if (!ok) owner.droppedEvents = w.getDroppedCount();
+            return ok;
+        }
+
+        public boolean writeCsv(String header, String line) {
+            TelemetryWriter w = ensureWriter("csv");
+            if (w == null) return false;
+            boolean ok = w.writeCsvRow(header, line);
+            if (!ok) owner.droppedEvents = w.getDroppedCount();
+            return ok;
+        }
+
+        public String outputFile() {
+            if (owner == null || owner.telemetryWriter == null) {
+                return "config/mcmcp_telemetry/" + TelemetryWriter.sanitizeSessionId(owner != null ? owner.id : "script") + ".jsonl";
+            }
+            return owner.telemetryWriter.getOutputFileRelativeHint();
+        }
+
+        public void flush() {
+            if (owner != null && owner.telemetryWriter != null) {
+                owner.telemetryWriter.flush();
+            }
+        }
+    }
+
     private final SandboxContextFactory contextFactory = new SandboxContextFactory();
     private final McpConfig config;
     private final MainThreadDispatcher dispatcher;
@@ -293,6 +361,8 @@ public final class ScriptEngineService {
         volatile long lastDurationMs = 0;
         volatile String lastError = null;
         volatile JsonElement lastResult = JsonNull.INSTANCE;
+        volatile long droppedEvents = 0L;
+        volatile TelemetryWriter telemetryWriter = null;
 
         PersistentScript(String id, String trigger, String code, Script compiled, int intervalTicks, String packetFilterLower, int budgetMs) {
             this.id = id;
@@ -329,8 +399,10 @@ public final class ScriptEngineService {
         JsonObject toSummary(boolean includeLogs) {
             JsonObject o = new JsonObject();
             o.addProperty("id", id);
+            o.addProperty("script_id", id);
             o.addProperty("trigger", trigger);
             o.addProperty("enabled", enabled);
+            o.addProperty("running", enabled);
             if ("tick".equals(trigger)) {
                 o.addProperty("intervalTicks", intervalTicks);
             } else {
@@ -338,6 +410,11 @@ public final class ScriptEngineService {
             }
             o.addProperty("budgetMs", budgetMs);
             o.addProperty("runCount", runCount);
+            o.addProperty("tick_count", runCount);
+            o.addProperty("dropped_events", telemetryWriter != null ? telemetryWriter.getDroppedCount() : droppedEvents);
+            if (telemetryWriter != null) {
+                o.addProperty("output_file", telemetryWriter.getOutputFileRelativeHint());
+            }
             o.addProperty("errorCount", errorCount);
             o.addProperty("consecutiveErrors", consecutiveErrors);
             o.addProperty("createdAtMs", createdAtMs);
@@ -345,12 +422,25 @@ public final class ScriptEngineService {
             o.addProperty("lastDurationMs", lastDurationMs);
             if (lastError != null) {
                 o.addProperty("lastError", lastError);
+                o.addProperty("last_error", lastError);
+            } else {
+                o.add("last_error", JsonNull.INSTANCE);
             }
             o.add("lastResult", lastResult != null ? lastResult : JsonNull.INSTANCE);
             if (includeLogs) {
                 o.add("logs", snapshotLogs());
             }
             return o;
+        }
+
+        void closeTelemetry() {
+            TelemetryWriter w = this.telemetryWriter;
+            if (w != null) {
+                this.droppedEvents = w.getDroppedCount();
+                w.flush();
+                w.close();
+                this.telemetryWriter = null;
+            }
         }
     }
 
@@ -399,6 +489,9 @@ public final class ScriptEngineService {
     }
 
     public void stopAllPersistentScripts() {
+        for (PersistentScript ps : persistentScripts.values()) {
+            ps.closeTelemetry();
+        }
         persistentScripts.clear();
         pendingPackets.clear();
         pendingPacketCount.set(0);
@@ -412,10 +505,10 @@ public final class ScriptEngineService {
             throw new IllegalStateException("Script registration blocked: MCP Kill Switch is active.");
         }
         if (id == null || id.isBlank()) {
-            throw new IllegalArgumentException("Persistent script 'id' is required.");
+            throw new IllegalArgumentException("Persistent script 'id' cannot be empty. Accepted fields: id (aliases: script_id, scriptId). Minimal example: {action:'register', id:'hmr_20hz', trigger:'tick', intervalTicks:1, code:'telemetry.write({tick: ctx.tick});'}");
         }
         if (code == null || code.isBlank()) {
-            throw new IllegalArgumentException("Persistent script 'code' cannot be empty.");
+            throw new IllegalArgumentException("Persistent script 'code' cannot be empty. Accepted fields: code (aliases: script, source). Minimal example: {action:'register', id:'hmr_20hz', trigger:'tick', intervalTicks:1, code:'telemetry.write({tick: ctx.tick});'}");
         }
         String cleanId = id.trim();
         if (!persistentScripts.containsKey(cleanId) && persistentScripts.size() >= MAX_PERSISTENT_SCRIPTS) {
@@ -432,11 +525,17 @@ public final class ScriptEngineService {
 
         Script compiled = compilePersistentFunction(cleanId, code);
         PersistentScript ps = new PersistentScript(cleanId, normalizedTrigger, code, compiled, safeInterval, filterLower, safeBudgetMs);
-        persistentScripts.put(cleanId, ps);
+        PersistentScript prev = persistentScripts.put(cleanId, ps);
+        if (prev != null) prev.closeTelemetry();
 
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("action", "registered");
+        res.addProperty("script_id", cleanId);
+        res.addProperty("running", true);
+        res.addProperty("tick_count", 0L);
+        res.addProperty("dropped_events", 0L);
+        res.add("last_error", JsonNull.INSTANCE);
         res.add("script", ps.toSummary(false));
         return res;
     }
@@ -460,7 +559,9 @@ public final class ScriptEngineService {
         }
         String cleanId = id.trim();
         PersistentScript removed = persistentScripts.remove(cleanId);
+        if (removed != null) removed.closeTelemetry();
         JsonObject res = new JsonObject();
+        res.addProperty("script_id", cleanId);
         res.addProperty("ok", removed != null);
         res.addProperty("removed", removed != null);
         res.addProperty("id", cleanId);
@@ -504,6 +605,9 @@ public final class ScriptEngineService {
         }
         if (!hasPacketListener) return;
         if (pendingPacketCount.get() >= MAX_PENDING_PACKET_EVENTS) {
+            for (PersistentScript ps : persistentScripts.values()) {
+                if (ps.enabled && "packet".equals(ps.trigger)) ps.droppedEvents++;
+            }
             return;
         }
         pendingPackets.offer(record);
@@ -569,6 +673,7 @@ public final class ScriptEngineService {
             attachSymbolWrapFactory(cx);
             Scriptable scope = cx.initSafeStandardObjects();
             populateScope(scope, mc, consoleOut);
+            ScriptableObject.putProperty(scope, "telemetry", Context.javaToJS(new TelemetryBridge(ps), scope));
             Object jsCtx = jsonToJs(cx, scope, enrichedCtx);
             ScriptableObject.putProperty(scope, "ctx", jsCtx);
             Object fnObj = ps.compiled.exec(cx, scope);

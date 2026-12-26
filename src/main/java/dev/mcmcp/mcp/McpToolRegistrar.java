@@ -11,6 +11,7 @@ import dev.mcmcp.action.SessionController;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.JsonUtil;
+import dev.mcmcp.core.QueryHelper;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.debug.CrashAnalyzer;
 import dev.mcmcp.debug.ErrorFingerprinter;
@@ -292,7 +293,9 @@ public final class McpToolRegistrar {
         server.registerTool(new McpTool(
                 "get_status",
                 "Get Minecraft Universal MCP server status, version, kill-switch state, active input/movement simulations, and feature flags.",
-                JsonUtil.schema(Map.of()),
+                schema(
+                        entry("mod_id", JsonUtil.prop("string", "Optional mod ID substring filter for jar_path/last_modified_ms/sha256_short metadata"))
+                ),
                 args -> {
                     JsonObject res = new JsonObject();
                     res.addProperty("ok", true);
@@ -318,6 +321,7 @@ public final class McpToolRegistrar {
 
                     res.add("actionState", actionSimulator.getActiveState());
                     res.add("lease", safetyGuard.getLeaseStatusJson());
+                    res.add("loadedMods", reflection.buildModBuildMetadata(QueryHelper.resolveStringAlias(args, "", "mod_id", "modId")));
                     return res;
                 }
         ));
@@ -547,15 +551,7 @@ public final class McpToolRegistrar {
                                 "Invalid minLevel '" + minLevel + "'. Valid values: TRACE, DEBUG, INFO, WARN, ERROR, FATAL."
                         );
                     }
-                    return logAppender.query(
-                            minLevel,
-                            JsonUtil.getString(args, "logger", ""),
-                            JsonUtil.getString(args, "regex", ""),
-                            getLong(args, "sinceId", -1L),
-                            JsonUtil.getInt(args, "limit", 100),
-                            JsonUtil.getBool(args, "errorsOnly", false),
-                            getNullableLong(args, "expectedEpoch")
-                    );
+                    return logAppender.query(args, minLevel);
                 },
                 Annotations.READ_ONLY,
                 args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
@@ -726,6 +722,13 @@ public final class McpToolRegistrar {
                         entry("includeFields", JsonUtil.prop("boolean", "Include reflected packet fields in output (default: true)")),
                         entry("compact", JsonUtil.prop("boolean", "Compact mode: return only {id, direction, packetId} per packet to save tokens (default: false)")),
                         entry("captureFields", JsonUtil.prop("boolean", "When action=set_fields, enable/disable field reflection during capture")),
+                        entry("types", JsonUtil.prop("array", "Optional packet type whitelist")),
+                        entry("exclude_types", JsonUtil.prop("array", "Optional packet type blacklist")),
+                        entry("contains", JsonUtil.prop("string", "Substring filter on packet id/class/fields")),
+                        entry("since_ms", JsonUtil.prop("integer", "Filter packets with timestampMs >= since_ms")),
+                        entry("summary_only", JsonUtil.prop("boolean", "Aggregate per-second counts by packet type")),
+                        entry("max_items", JsonUtil.prop("integer", "Max items returned (max: 2000)")),
+                        entry("fields", JsonUtil.prop("array", "Optional field projection list")),
                         entry("topN", JsonUtil.prop("integer", "When action=stats, top N packet types to return (default: 25)"))
                 ),
                 args -> {
@@ -749,16 +752,7 @@ public final class McpToolRegistrar {
                             packetInspector.setCaptureFields(enable);
                             yield JsonUtil.ok("Packet field capture set to " + enable);
                         }
-                        default -> packetInspector.query(
-                                JsonUtil.getString(args, "direction", "ALL"),
-                                JsonUtil.getString(args, "name", ""),
-                                JsonUtil.getString(args, "regex", ""),
-                                getLong(args, "sinceId", -1L),
-                                JsonUtil.getInt(args, "limit", 80),
-                                JsonUtil.getBool(args, "includeFields", true),
-                                getNullableLong(args, "expectedEpoch"),
-                                JsonUtil.getBool(args, "compact", false)
-                        );
+                        default -> packetInspector.query(args);
                     };
                 },
                 Annotations.READ_ONLY,
@@ -777,6 +771,16 @@ public final class McpToolRegistrar {
                         entry("sinceId", JsonUtil.prop("integer", "Return only events with id > sinceId")),
                         entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit buffer clear")),
                         entry("limit", JsonUtil.prop("integer", "Maximum events returned (default: 80, max: 500)")),
+                        entry("event_type", JsonUtil.prop("string", "Alias for type")),
+                        entry("since_ts", JsonUtil.prop("integer", "Filter events with timestampMs >= since_ts")),
+                        entry("offset", JsonUtil.prop("integer", "Pagination offset")),
+                        entry("cursor", JsonUtil.prop("string", "Pagination cursor from next_cursor")),
+                        entry("max_items", JsonUtil.prop("integer", "Max items returned (default: 200, max: 2000)")),
+                        entry("compact", JsonUtil.prop("boolean", "Return compact event fields only")),
+                        entry("fields", JsonUtil.prop("array", "Optional field projection list")),
+                        entry("persist_to_file", JsonUtil.prop("boolean", "Enable/disable streaming events to JSONL/CSV file")),
+                        entry("format", JsonUtil.enumProp("Persistence format (default: jsonl)", "jsonl", "csv")),
+                        entry("session_id", JsonUtil.prop("string", "Telemetry session identifier")),
                         entry("clear", JsonUtil.prop("boolean", "Clear event buffer instead of querying (default: false)"))
                 ),
                 args -> {
@@ -784,13 +788,11 @@ public final class McpToolRegistrar {
                         eventMonitor.clear();
                         return JsonUtil.ok("Event buffer cleared.");
                     }
-                    return eventMonitor.query(
-                            JsonUtil.getString(args, "type", ""),
-                            JsonUtil.getString(args, "regex", ""),
-                            getLong(args, "sinceId", -1L),
-                            JsonUtil.getInt(args, "limit", 80),
-                            getNullableLong(args, "expectedEpoch")
-                    );
+                    if (args != null && (args.has("persist_to_file") || args.has("persistToFile"))) {
+                        boolean persist = QueryHelper.resolveBoolAlias(args, false, "persist_to_file", "persistToFile");
+                        return eventMonitor.configurePersistence(persist, QueryHelper.resolveStringAlias(args, "jsonl", "format"), QueryHelper.resolveStringAlias(args, "events_" + System.currentTimeMillis(), "session_id", "sessionId"));
+                    }
+                    return eventMonitor.query(args);
                 },
                 Annotations.READ_ONLY,
                 args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
@@ -997,7 +999,7 @@ public final class McpToolRegistrar {
                 "Event-driven wait (zero LLM polling): blocks on virtual thread until gui_open, gui_close, chat_match, packet_seen, move_done, or world_change occurs. Pass sinceSeq (from send_chat/get_hud_context) or sinceId (for packets) to check buffered messages first with zero race conditions.",
                 JsonUtil.schema(
                         mapOf(
-                                entry("event", JsonUtil.enumProp("Event to wait for", "gui_open", "gui_close", "chat_match", "packet_seen", "move_done", "world_change")),
+                                entry("event", JsonUtil.enumProp("Event to wait for", "gui_open", "screen_opened", "gui_close", "screen_closed", "chat_match", "actionbar_matches", "packet_seen", "teleport_detected", "move_done", "world_change")),
                                 entry("filter", JsonUtil.prop("string", "Optional substring/regex filter (GUI title/class, chat text, or packet ID)")),
                                 entry("regex", JsonUtil.prop("boolean", "Treat filter as regex for chat_match (default: false)")),
                                 entry("direction", JsonUtil.enumProp("Optional packet direction for packet_seen", "S2C", "C2S")),
@@ -1184,7 +1186,7 @@ public final class McpToolRegistrar {
                 "record_actions",
                 "Record player actions (screen changes, hotbar slots, waypoints, chat replies) and export a runnable JSON E2E test spec under config/mcmcp_tests/.",
                 schema(
-                        entry("action", JsonUtil.enumProp("Recorder action (default: status)", "start", "stop", "status", "export_e2e")),
+                        entry("action", JsonUtil.enumProp("Recorder action (default: status)", "start", "stop", "status", "export_e2e", "telemetry_start", "telemetry_stop", "telemetry_status")),
                         entry("name", JsonUtil.prop("string", "Recording / test spec name (default: recorded_flow)")),
                         entry("export", JsonUtil.prop("boolean", "Auto-export E2E JSON spec on stop (default: true)"))
                 ),
@@ -1227,7 +1229,9 @@ public final class McpToolRegistrar {
                         entry("action", JsonUtil.enumProp("Script lifecycle action (default: list)", "register", "list", "stop", "stop_all", "logs")),
                         entry("id", JsonUtil.prop("string", "Unique script ID (required for register, stop, logs)")),
                         entry("trigger", JsonUtil.enumProp("Trigger type for register (default: tick)", "tick", "packet")),
-                        entry("code", JsonUtil.prop("string", "JavaScript function body receiving enriched 'ctx' ({scriptId, trigger, tick, runCount, timestampMs, ...}) for action=register")),
+                        entry("code", JsonUtil.prop("string", "JavaScript function body receiving enriched 'ctx' and sandboxed 'telemetry' writer for action=register (aliases: script, source)")),
+                        entry("script", JsonUtil.prop("string", "Alias for code")),
+                        entry("source", JsonUtil.prop("string", "Alias for code")),
                         entry("intervalTicks", JsonUtil.prop("integer", "Run every N client ticks when trigger=tick (1-1200, default: 20)")),
                         entry("packetFilter", JsonUtil.prop("string", "Optional substring filter on packetId/className when trigger=packet")),
                         entry("budgetMs", JsonUtil.prop("integer", "Max execution time per invocation in ms (5-50, default: 15)"))
@@ -1236,19 +1240,19 @@ public final class McpToolRegistrar {
                     String action = JsonUtil.getString(args, "action", "list").toLowerCase();
                     return switch (action) {
                         case "register" -> scriptEngine.registerPersistentScript(
-                                JsonUtil.getString(args, "id", ""),
-                                JsonUtil.getString(args, "trigger", "tick"),
-                                JsonUtil.getString(args, "code", ""),
-                                JsonUtil.getInt(args, "intervalTicks", 20),
-                                JsonUtil.getString(args, "packetFilter", ""),
-                                JsonUtil.getInt(args, "budgetMs", 15)
+                                QueryHelper.resolveStringAlias(args, "", "id", "script_id", "scriptId"),
+                                QueryHelper.resolveStringAlias(args, "tick", "trigger"),
+                                QueryHelper.resolveStringAlias(args, "", "code", "script", "source"),
+                                JsonUtil.getInt(args, "intervalTicks", JsonUtil.getInt(args, "interval_ticks", 20)),
+                                QueryHelper.resolveStringAlias(args, "", "packetFilter", "packet_filter"),
+                                JsonUtil.getInt(args, "budgetMs", JsonUtil.getInt(args, "budget_ms", 15))
                         );
-                        case "stop" -> scriptEngine.stopPersistentScript(JsonUtil.getString(args, "id", ""));
+                        case "stop" -> scriptEngine.stopPersistentScript(QueryHelper.resolveStringAlias(args, "", "id", "script_id", "scriptId"));
                         case "stop_all" -> {
                             scriptEngine.stopAllPersistentScripts();
                             yield JsonUtil.ok("Stopped all persistent background scripts.");
                         }
-                        case "logs" -> scriptEngine.getPersistentScriptLogs(JsonUtil.getString(args, "id", ""));
+                        case "logs" -> scriptEngine.getPersistentScriptLogs(QueryHelper.resolveStringAlias(args, "", "id", "script_id", "scriptId"));
                         case "list", "" -> scriptEngine.listPersistentScripts();
                         default -> JsonUtil.error(
                                 "Unknown manage_scripts action: '" + action + "'.",

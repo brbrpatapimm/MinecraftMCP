@@ -19,6 +19,7 @@ import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
 import dev.mcmcp.debug.RegistryInspector;
 import dev.mcmcp.debug.SymbolResolver;
+import dev.mcmcp.debug.TelemetryRecorder;
 import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.mcp.McpHttpServer;
 import dev.mcmcp.mcp.McpToolRegistrar;
@@ -78,6 +79,7 @@ public final class MinecraftMcpMod implements ClientModInitializer {
     private RegistryInspector registryInspector;
     private SessionController sessionController;
     private ActionRecorder actionRecorder;
+    private TelemetryRecorder telemetryRecorder;
     private EventWaiter eventWaiter;
     private ScriptEngineService scriptEngine;
     private McpHttpServer mcpServer;
@@ -104,6 +106,9 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         this.logAppender = new LogCaptureAppender(config.logBufferSize);
         this.symbolResolver = new SymbolResolver();
         this.logAppender.setSymbolResolver(symbolResolver);
+        this.eventMonitor.setSymbolResolver(symbolResolver);
+        this.guiInspector.setSymbolResolver(symbolResolver);
+        this.telemetryRecorder = new TelemetryRecorder(symbolResolver);
         this.reflection = new ReflectionInspector(config, dispatcher, symbolResolver);
         this.crashAnalyzer = new CrashAnalyzer(symbolResolver, reflection);
         this.errorFingerprinter = new ErrorFingerprinter(256);
@@ -140,6 +145,7 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         this.registryInspector = new RegistryInspector();
         this.sessionController = new SessionController(config, dispatcher, safetyGuard, () -> this.mcpServer);
         this.actionRecorder = new ActionRecorder(hudScanner);
+        this.actionRecorder.setTelemetryRecorder(telemetryRecorder);
         this.eventWaiter = new EventWaiter(dispatcher, safetyGuard, hudScanner, packetInspector, actionSimulator);
         this.scriptEngine = new ScriptEngineService(
                 config,
@@ -163,13 +169,14 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         actionSimulator.registerHooks();
         blockWatcher.registerHooks();
         actionRecorder.registerHooks();
+        telemetryRecorder.registerHooks();
         scriptEngine.registerHooks();
         safetyGuard.registerStopHook(overlay::clearAll);
 
         // Record per-frame timing for profiler
         HudElementRegistry.addLast(
                 Identifier.fromNamespaceAndPath(MOD_ID, "frame_profiler"),
-                (graphics, tickCounter) -> profiler.recordFrame()
+                (graphics, tickCounter) -> { profiler.recordFrame(); if (telemetryRecorder != null) telemetryRecorder.onRenderFrame(Minecraft.getInstance()); }
         );
 
         // Register emergency kill switch hotkey (default: F9)
@@ -398,6 +405,12 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         }
         if (freezeWatchdog != null) {
             freezeWatchdog.stop();
+        }
+        if (telemetryRecorder != null) {
+            telemetryRecorder.shutdown();
+        }
+        if (eventMonitor != null) {
+            eventMonitor.stopPersistence();
         }
         if (logAppender != null) {
             logAppender.detach();

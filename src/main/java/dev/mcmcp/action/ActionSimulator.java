@@ -113,7 +113,15 @@ public final class ActionSimulator {
             }
             if (!Double.isNaN(distanceToTarget)) {
                 o.addProperty("distanceToTarget", JsonUtil.round3(distanceToTarget));
+                o.addProperty("final_distance", JsonUtil.round3(distanceToTarget));
             }
+            String stopReason = switch (state == null ? "" : state) {
+                case "arrived" -> "reached";
+                case "goal_blocked", "path_blocked", "stuck" -> "blocked";
+                case "timeout" -> "timeout";
+                default -> "cancelled";
+            };
+            o.addProperty("stop_reason", stopReason);
             o.addProperty("remainingTicks", remainingTicks);
             return o;
         }
@@ -176,6 +184,19 @@ public final class ActionSimulator {
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
     }
 
+    private static volatile boolean anyMoveActiveGlobal = false;
+
+    public static boolean isAnyVirtualInputActive() {
+        if (anyMoveActiveGlobal) return true;
+        for (HeldKeyEntry e : VIRTUAL_HELD_KEYS.values()) {
+            if (e.remainingTicks.get() != 0) return true;
+        }
+        for (ClickEntry e : VIRTUAL_CLICKS.values()) {
+            if (e.clicks.get() > 0) return true;
+        }
+        return false;
+    }
+
     public static boolean isVirtualKeyDown(String keyMappingName) {
         if (keyMappingName == null) return false;
         HeldKeyEntry entry = VIRTUAL_HELD_KEYS.get(keyMappingName);
@@ -198,6 +219,7 @@ public final class ActionSimulator {
     public static void clearAllVirtualInputsForTest() {
         VIRTUAL_HELD_KEYS.clear();
         VIRTUAL_CLICKS.clear();
+        anyMoveActiveGlobal = false;
     }
 
     public void emergencyReleaseAll() {
@@ -304,6 +326,7 @@ public final class ActionSimulator {
             if (goal.sprint()) {
                 VIRTUAL_HELD_KEYS.put("key.sprint", new HeldKeyEntry(2, goal.ownerLeaseId()));
             }
+            anyMoveActiveGlobal = true;
             activeMoveGoal = new MoveGoal(
                     goal.moveId(), goal.ownerLeaseId(),
                     goal.x(), goal.y(), goal.z(),
@@ -477,6 +500,7 @@ public final class ActionSimulator {
                 VIRTUAL_HELD_KEYS.put("key.jump", new HeldKeyEntry(2, ownerLease));
             }
 
+            anyMoveActiveGlobal = true;
             activeMoveGoal = new MoveGoal(
                     goal.moveId(),
                     ownerLease,
@@ -591,9 +615,13 @@ public final class ActionSimulator {
             player.setXRot(newPitch);
 
             JsonObject res = new JsonObject();
+            float finalYawErr = Math.abs(Mth.wrapDegrees(newYaw - player.getYRot()));
             res.addProperty("ok", true);
             res.addProperty("yaw", newYaw);
             res.addProperty("pitch", newPitch);
+            res.addProperty("final_yaw_err", JsonUtil.round3(finalYawErr));
+            res.addProperty("elapsed_ms", 0L);
+            res.addProperty("stop_reason", "reached");
             return res;
         });
     }
@@ -636,6 +664,8 @@ public final class ActionSimulator {
         res.addProperty("action", act);
         res.addProperty("keyMapping", mappingName);
         res.addProperty("durationTicks", durationTicks);
+        res.addProperty("elapsed_ms", 0L);
+        res.addProperty("stop_reason", "reached");
         if (ownerLeaseId > 0L) {
             res.addProperty("ownerLeaseId", ownerLeaseId);
         }
@@ -722,6 +752,7 @@ public final class ActionSimulator {
                 superseded = completeGoalLocked(activeMoveGoal, "superseded", Double.NaN, Double.NaN, Double.NaN, Double.NaN);
             }
             CompletableFuture<MoveTerminal> terminalFuture = new CompletableFuture<>();
+            anyMoveActiveGlobal = true;
             activeMoveGoal = new MoveGoal(
                     moveId, ownerLeaseId, x, y, z, safeTol, safeTicks, sprint, autoJump,
                     pathfind, 0, 0, initX, initZ, waypoints, 0, terminalFuture
@@ -1144,7 +1175,29 @@ public final class ActionSimulator {
 
     private record MarkedEntity(int mark, int id, String uuid, String type, String name, double dist, int screenX, int screenY) {}
 
+    public JsonObject captureScreenshot(JsonObject args) {
+        boolean includeBase64 = JsonUtil.getBool(args, "includeBase64", true);
+        boolean marks = JsonUtil.getBool(args, "marks", false);
+        int maxWidth = JsonUtil.getInt(args, "max_width", JsonUtil.getInt(args, "maxWidth", 0));
+        int quality = JsonUtil.getInt(args, "quality", 100);
+        int[] region = null;
+        if (args != null && args.has("region") && args.get("region").isJsonObject()) {
+            JsonObject rg = args.getAsJsonObject("region");
+            region = new int[]{
+                    JsonUtil.getInt(rg, "x", 0),
+                    JsonUtil.getInt(rg, "y", 0),
+                    JsonUtil.getInt(rg, "width", 0),
+                    JsonUtil.getInt(rg, "height", 0)
+            };
+        }
+        return captureScreenshot(includeBase64, marks, maxWidth, quality, region);
+    }
+
     public JsonObject captureScreenshot(boolean includeBase64, boolean marks) {
+        return captureScreenshot(includeBase64, marks, 0, 100, null);
+    }
+
+    public JsonObject captureScreenshot(boolean includeBase64, boolean marks, int maxWidth, int quality, int[] region) {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
@@ -1190,9 +1243,57 @@ public final class ActionSimulator {
                             res.addProperty("markCount", arr.size());
                         }
                         if (includeBase64) {
-                            byte[] pngBytes = Files.readAllBytes(outFile);
-                            res.addProperty("mimeType", "image/png");
-                            res.addProperty("base64", Base64.getEncoder().encodeToString(pngBytes));
+                            boolean needPost = maxWidth > 0 || (quality > 0 && quality < 100) || (region != null && region[2] > 0 && region[3] > 0);
+                            if (!needPost) {
+                                byte[] pngBytes = Files.readAllBytes(outFile);
+                                res.addProperty("mimeType", "image/png");
+                                res.addProperty("base64", Base64.getEncoder().encodeToString(pngBytes));
+                            } else {
+                                java.awt.image.BufferedImage bi = javax.imageio.ImageIO.read(outFile.toFile());
+                                if (region != null && region[2] > 0 && region[3] > 0) {
+                                    int rx = Math.max(0, Math.min(region[0], bi.getWidth() - 1));
+                                    int ry = Math.max(0, Math.min(region[1], bi.getHeight() - 1));
+                                    int rw = Math.max(1, Math.min(region[2], bi.getWidth() - rx));
+                                    int rh = Math.max(1, Math.min(region[3], bi.getHeight() - ry));
+                                    bi = bi.getSubimage(rx, ry, rw, rh);
+                                }
+                                if (maxWidth > 0 && bi.getWidth() > maxWidth) {
+                                    int newW = maxWidth;
+                                    int newH = Math.max(1, (int) Math.round(bi.getHeight() * (maxWidth / (double) bi.getWidth())));
+                                    java.awt.image.BufferedImage scaled = new java.awt.image.BufferedImage(newW, newH, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                                    java.awt.Graphics2D g2 = scaled.createGraphics();
+                                    g2.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                                    g2.drawImage(bi, 0, 0, newW, newH, null);
+                                    g2.dispose();
+                                    bi = scaled;
+                                }
+                                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                if (quality > 0 && quality < 100) {
+                                    java.awt.image.BufferedImage rgb = (bi.getType() == java.awt.image.BufferedImage.TYPE_INT_RGB) ? bi : new java.awt.image.BufferedImage(bi.getWidth(), bi.getHeight(), java.awt.image.BufferedImage.TYPE_INT_RGB);
+                                    if (rgb != bi) {
+                                        java.awt.Graphics2D g = rgb.createGraphics();
+                                        g.drawImage(bi, 0, 0, null);
+                                        g.dispose();
+                                    }
+                                    javax.imageio.ImageWriter writer = javax.imageio.ImageIO.getImageWritersByFormatName("jpeg").next();
+                                    javax.imageio.ImageWriteParam param = writer.getDefaultWriteParam();
+                                    param.setCompressionMode(javax.imageio.ImageWriteParam.MODE_EXPLICIT);
+                                    param.setCompressionQuality(Math.max(0.1f, Math.min(quality / 100.0f, 1.0f)));
+                                    try (javax.imageio.stream.ImageOutputStream ios = javax.imageio.ImageIO.createImageOutputStream(baos)) {
+                                        writer.setOutput(ios);
+                                        writer.write(null, new javax.imageio.IIOImage(rgb, null, null), param);
+                                    } finally {
+                                        writer.dispose();
+                                    }
+                                    res.addProperty("mimeType", "image/jpeg");
+                                } else {
+                                    javax.imageio.ImageIO.write(bi, "png", baos);
+                                    res.addProperty("mimeType", "image/png");
+                                }
+                                res.addProperty("outputWidth", bi.getWidth());
+                                res.addProperty("outputHeight", bi.getHeight());
+                                res.addProperty("base64", Base64.getEncoder().encodeToString(baos.toByteArray()));
+                            }
                         }
                         future.complete(res);
                     } catch (Throwable t) {

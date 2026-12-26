@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import dev.mcmcp.core.BufferIntegrity;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import dev.mcmcp.core.TextNormalizer;
 import dev.mcmcp.mixin.BossHealthOverlayAccessor;
 import dev.mcmcp.mixin.GuiAccessor;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -66,6 +67,7 @@ public final class HudContextScanner {
     private final List<Consumer<ChatEntry>> chatListeners = new CopyOnWriteArrayList<>();
 
     private volatile String lastOverlayText = "";
+    private volatile String lastOverlayRaw = "";
     private volatile long lastOverlayTimestampMs = 0;
 
     public HudContextScanner(MainThreadDispatcher dispatcher) {
@@ -79,9 +81,11 @@ public final class HudContextScanner {
 
     public void registerFabricHooks() {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
-            String clean = sanitizeText(message != null ? message.getString() : "");
+            String raw = message != null ? message.getString() : "";
+            String clean = sanitizeText(raw);
             if (clean.isEmpty()) return;
             if (overlay) {
+                lastOverlayRaw = raw;
                 lastOverlayText = clean;
                 lastOverlayTimestampMs = System.currentTimeMillis();
             } else {
@@ -136,6 +140,9 @@ public final class HudContextScanner {
         if (listener != null) chatListeners.remove(listener);
     }
 
+    public String getLastOverlayText() { return lastOverlayText; }
+    public String getLastOverlayRaw() { return lastOverlayRaw; }
+    public long getLastOverlayTimestampMs() { return lastOverlayTimestampMs; }
     public long getLatestChatSeq() {
         synchronized (chatBuffer) { return Math.max(0L, nextChatSeq - 1L); }
     }
@@ -279,27 +286,37 @@ public final class HudContextScanner {
         Objective sidebar = scoreboard.getDisplayObjective(DisplaySlot.SIDEBAR);
         if (sidebar == null) return out;
 
+        String sbTitleRaw = sidebar.getDisplayName().getString();
         out.addProperty("objective", sidebar.getName());
-        out.addProperty("title", sanitizeText(sidebar.getDisplayName().getString()));
+        out.addProperty("title", sanitizeText(sbTitleRaw));
+        out.addProperty("title_raw", sbTitleRaw);
+        out.addProperty("title_normalized", TextNormalizer.normalize(sbTitleRaw));
 
         List<PlayerScoreEntry> entries = new ArrayList<>(scoreboard.listPlayerScores(sidebar));
         entries.sort(Comparator.comparingInt(PlayerScoreEntry::value).reversed()
                 .thenComparing(PlayerScoreEntry::owner, String.CASE_INSENSITIVE_ORDER));
 
         JsonArray lines = new JsonArray();
+        JsonArray linesRaw = new JsonArray();
+        JsonArray linesNorm = new JsonArray();
         int count = 0;
         for (PlayerScoreEntry entry : entries) {
             if (count >= 20) break;
             if (entry.isHidden()) continue;
             PlayerTeam team = scoreboard.getPlayersTeam(entry.owner());
             Component formatted = PlayerTeam.formatNameForTeam(team, entry.display() != null ? entry.display() : Component.literal(entry.owner()));
-            String line = sanitizeText(formatted.getString());
+            String rawLine = formatted.getString();
+            String line = sanitizeText(rawLine);
             if (!line.isEmpty()) {
                 lines.add(line);
+                linesRaw.add(rawLine);
+                linesNorm.add(TextNormalizer.normalize(rawLine));
                 count++;
             }
         }
         out.add("lines", lines);
+        out.add("lines_raw", linesRaw);
+        out.add("lines_normalized", linesNorm);
         return out;
     }
 
@@ -320,7 +337,10 @@ public final class HudContextScanner {
             for (LerpingBossEvent ev : events.values()) {
                 if (count >= 8) break;
                 JsonObject o = new JsonObject();
-                o.addProperty("name", sanitizeText(ev.getName().getString()));
+                String bbRaw = ev.getName().getString();
+                o.addProperty("name", sanitizeText(bbRaw));
+                o.addProperty("name_raw", bbRaw);
+                o.addProperty("name_normalized", TextNormalizer.normalize(bbRaw));
                 o.addProperty("progress", JsonUtil.round3(ev.getProgress()));
                 o.addProperty("color", ev.getColor().getName());
                 arr.add(o);
@@ -403,10 +423,22 @@ public final class HudContextScanner {
             }
         }
 
-        if (actionbar.isEmpty() && !lastOverlayText.isEmpty() && (System.currentTimeMillis() - lastOverlayTimestampMs) <= 15_000L) {
+        long nowMs = System.currentTimeMillis();
+        long ageMs = lastOverlayTimestampMs > 0L ? Math.max(0L, nowMs - lastOverlayTimestampMs) : -1L;
+        String actionbarRaw = lastOverlayRaw;
+        if (actionbar.isEmpty() && !lastOverlayText.isEmpty() && ageMs >= 0L && ageMs <= 15_000L) {
             actionbar = lastOverlayText;
         }
-        if (!actionbar.isEmpty()) out.addProperty("actionbar", actionbar);
+        if (!actionbar.isEmpty()) {
+            out.addProperty("actionbar", actionbar);
+            out.addProperty("actionbar_raw", !actionbarRaw.isEmpty() ? actionbarRaw : actionbar);
+            out.addProperty("actionbar_normalized", TextNormalizer.normalize(!actionbarRaw.isEmpty() ? actionbarRaw : actionbar));
+            if (ageMs >= 0L) {
+                out.addProperty("actionbar_age_ms", ageMs);
+            }
+        } else if (ageMs >= 0L) {
+            out.addProperty("actionbar_age_ms", ageMs);
+        }
         if (titleTicks > 0) {
             out.addProperty("titleTicksRemaining", titleTicks);
             if (title != null && !title.isEmpty()) out.addProperty("title", title);
@@ -446,9 +478,6 @@ public final class HudContextScanner {
      * Removes legacy Minecraft formatting codes (§a, §l, etc.) and collapses repeated whitespace.
      */
     public static String sanitizeText(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
-        String stripped = LEGACY_FORMATTING.matcher(raw).replaceAll("");
-        String collapsed = stripped.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s{2,}", " ").trim();
-        return collapsed;
+        return TextNormalizer.stripFormatting(raw);
     }
 }
