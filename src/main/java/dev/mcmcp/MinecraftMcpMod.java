@@ -9,6 +9,7 @@ import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
+import dev.mcmcp.core.TextNormalizer;
 import dev.mcmcp.debug.CrashAnalyzer;
 import dev.mcmcp.debug.ErrorFingerprinter;
 import dev.mcmcp.debug.EventMonitor;
@@ -29,6 +30,7 @@ import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
 import dev.mcmcp.script.ScriptEngineService;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
@@ -48,6 +50,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MinecraftMcpMod implements ClientModInitializer {
@@ -92,6 +95,11 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         LOGGER.info("[MCMCP] Initializing Minecraft Universal MCP client mod...");
 
         this.config = McpConfig.load();
+        Path glyphPath = FabricLoader.getInstance().getConfigDir().resolve("mcmcp_glyphs.json");
+        int loadedGlyphs = TextNormalizer.loadCustomGlyphs(glyphPath);
+        if (loadedGlyphs > 0) {
+            LOGGER.info("[MCMCP] Loaded {} custom glyph mappings from {}", loadedGlyphs, glyphPath);
+        }
         this.safetyGuard = new SafetyGuard();
         this.dispatcher = new MainThreadDispatcher(config.mainThreadTimeoutMs);
 
@@ -340,6 +348,13 @@ public final class MinecraftMcpMod implements ClientModInitializer {
                     .then(ClientCommandManager.literal("clear-overlays").executes(ctx -> {
                         overlay.clearAll();
                         ctx.getSource().sendFeedback(Component.literal("[MCP] Cleared all 3D & HUD debug overlays.")
+                                .withStyle(ChatFormatting.AQUA));
+                        return 1;
+                    }))
+                    .then(ClientCommandManager.literal("reload-glyphs").executes(ctx -> {
+                        Path glyphPath = FabricLoader.getInstance().getConfigDir().resolve("mcmcp_glyphs.json");
+                        int count = TextNormalizer.loadCustomGlyphs(glyphPath);
+                        ctx.getSource().sendFeedback(Component.literal("[MCP] Reloaded " + count + " custom glyph mappings from " + glyphPath.getFileName())
                                 .withStyle(ChatFormatting.AQUA));
                         return 1;
                     }))

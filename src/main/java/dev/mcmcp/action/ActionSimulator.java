@@ -6,6 +6,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import dev.mcmcp.core.QueryHelper;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.mixin.MinecraftMixin;
 import dev.mcmcp.scan.HudContextScanner;
@@ -59,6 +60,7 @@ public final class ActionSimulator {
     private static final int MAX_ROLLING_REPLANS = 16;
     private static final int STUCK_CHECK_TICKS = 40;
     private static final double STUCK_MIN_MOVEMENT = 0.25;
+    private final AtomicLong lookGeneration = new AtomicLong(0L);
 
     private static final class HeldKeyEntry {
         final AtomicInteger remainingTicks;
@@ -581,22 +583,107 @@ public final class ActionSimulator {
         return o;
     }
 
+    public static double roundElapsedMs(long elapsedNanos) {
+        return Math.round((Math.max(0L, elapsedNanos) / 1_000_000.0) * 1000.0) / 1000.0;
+    }
+
+    public static float wrapDegrees(float deg) {
+        float f = deg % 360.0f;
+        if (f >= 180.0f) f -= 360.0f;
+        if (f < -180.0f) f += 360.0f;
+        return f;
+    }
+
+    public static double applyEasing(double t, String easing) {
+        double c = Math.max(0.0, Math.min(1.0, t));
+        String mode = easing == null ? "cubic_out" : easing.toLowerCase(Locale.ROOT).trim();
+        return switch (mode) {
+            case "linear" -> c;
+            case "spring" -> c >= 1.0 ? 1.0 : 1.0 - Math.exp(-6.0 * c) * Math.cos(Math.PI * 2.0 * c);
+            default -> 1.0 - Math.pow(1.0 - c, 3.0);
+        };
+    }
+
+    public static String resolveLookStopReason(float finalYawErr, float finalPitchErr, float targetPitch, float actualPitch, boolean cancelled, boolean killSwitch) {
+        if (killSwitch) return "kill_switch";
+        if (cancelled) return "cancelled";
+        if (finalYawErr <= 0.1f && finalPitchErr <= 0.1f) return "reached";
+        if (Math.abs(targetPitch) > 90.0f || (Math.abs(actualPitch) >= 89.99f && Math.abs(targetPitch - actualPitch) > 0.1f)) return "clamped";
+        return "partial";
+    }
+
+    public static JsonObject buildLookMetrics(float startYaw, float startPitch, float targetYaw, float targetPitch, float actualYaw, float actualPitch, long elapsedNanos, String stopReasonOverride) {
+        float deltaYaw = wrapDegrees(targetYaw - startYaw);
+        float deltaPitch = targetPitch - startPitch;
+        float finalYawErr = Math.abs(wrapDegrees(targetYaw - actualYaw));
+        float finalPitchErr = Math.abs(targetPitch - actualPitch);
+        String stopReason = stopReasonOverride != null ? stopReasonOverride : resolveLookStopReason(finalYawErr, finalPitchErr, targetPitch, actualPitch, false, false);
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("yaw", JsonUtil.round3(actualYaw));
+        res.addProperty("pitch", JsonUtil.round3(actualPitch));
+        res.addProperty("start_yaw", JsonUtil.round3(startYaw));
+        res.addProperty("start_pitch", JsonUtil.round3(startPitch));
+        res.addProperty("delta_yaw", JsonUtil.round3(deltaYaw));
+        res.addProperty("delta_pitch", JsonUtil.round3(deltaPitch));
+        res.addProperty("final_yaw_err", JsonUtil.round3(finalYawErr));
+        res.addProperty("final_pitch_err", JsonUtil.round3(finalPitchErr));
+        res.addProperty("elapsed_ms", roundElapsedMs(elapsedNanos));
+        res.addProperty("stop_reason", stopReason);
+        return res;
+    }
+
+    public static long computeExpectedDurationMs(String action, int effectiveTicks) {
+        String act = action == null ? "hold" : action.toLowerCase(Locale.ROOT);
+        if ("release".equals(act) || "release_all".equals(act)) return 0L;
+        return effectiveTicks > 0 ? effectiveTicks * 50L : -1L;
+    }
+
+    public static String resolveControlKeyStopReason(String action, boolean wait, String waitOutcome) {
+        String act = action == null ? "hold" : action.toLowerCase(Locale.ROOT);
+        if ("release_all".equals(act)) return "cancelled";
+        if ("release".equals(act)) return "released";
+        if (wait && waitOutcome != null && !waitOutcome.isEmpty()) return waitOutcome;
+        return "scheduled";
+    }
+
+    public JsonObject lookAt(JsonObject args) {
+        Double yaw = args != null && args.has("yaw") && !args.get("yaw").isJsonNull() ? args.get("yaw").getAsDouble() : null;
+        Double pitch = args != null && args.has("pitch") && !args.get("pitch").isJsonNull() ? args.get("pitch").getAsDouble() : null;
+        Double x = args != null && args.has("x") && !args.get("x").isJsonNull() ? args.get("x").getAsDouble() : null;
+        Double y = args != null && args.has("y") && !args.get("y").isJsonNull() ? args.get("y").getAsDouble() : null;
+        Double z = args != null && args.has("z") && !args.get("z").isJsonNull() ? args.get("z").getAsDouble() : null;
+        Integer entityId = args != null && args.has("entityId") && !args.get("entityId").isJsonNull() ? args.get("entityId").getAsInt() : null;
+        long durationMs = Math.max(0L, Math.min(10000L, QueryHelper.resolveLongAlias(args, 0L, "duration_ms", "durationMs")));
+        String easing = QueryHelper.resolveStringAlias(args, "cubic_out", "easing");
+        Double maxDegPerSec = (args != null && args.has("max_deg_per_sec") && !args.get("max_deg_per_sec").isJsonNull())
+                ? args.get("max_deg_per_sec").getAsDouble()
+                : ((args != null && args.has("maxDegPerSec") && !args.get("maxDegPerSec").isJsonNull()) ? args.get("maxDegPerSec").getAsDouble() : null);
+        boolean wait = QueryHelper.resolveBoolAlias(args, false, "wait");
+        return lookAt(yaw, pitch, x, y, z, entityId, durationMs, easing, maxDegPerSec, wait);
+    }
+
     public JsonObject lookAt(Double yaw, Double pitch, Double x, Double y, Double z, Integer entityId) {
+        return lookAt(yaw, pitch, x, y, z, entityId, 0L, "cubic_out", null, false);
+    }
+
+    public JsonObject lookAt(Double yaw, Double pitch, Double x, Double y, Double z, Integer entityId, long durationMs, String easing, Double maxDegPerSec, boolean wait) {
         assertAllowed();
-        return dispatcher.call(() -> {
+        long gen = lookGeneration.incrementAndGet();
+        long t0 = System.nanoTime();
+        long startedAtMs = System.currentTimeMillis();
+        float[] initAndTarget = dispatcher.call(() -> {
             Minecraft mc = Minecraft.getInstance();
             LocalPlayer player = requirePlayer(mc);
+            float startYaw = player.getYRot();
+            float startPitch = player.getXRot();
             float newYaw;
             float newPitch;
-
             if (entityId != null) {
                 ClientLevel level = requireLevel(mc);
                 Entity target = level.getEntity(entityId);
-                if (target == null) {
-                    throw new IllegalArgumentException("Entity not found: " + entityId);
-                }
-                Vec3 aim = target.getEyePosition();
-                float[] rot = computeLookAngles(player.getEyePosition(), aim);
+                if (target == null) throw new IllegalArgumentException("Entity not found: " + entityId);
+                float[] rot = computeLookAngles(player.getEyePosition(), target.getEyePosition());
                 newYaw = rot[0];
                 newPitch = rot[1];
             } else if (x != null && y != null && z != null) {
@@ -604,30 +691,94 @@ public final class ActionSimulator {
                 newYaw = rot[0];
                 newPitch = rot[1];
             } else if (yaw != null || pitch != null) {
-                newYaw = yaw != null ? yaw.floatValue() : player.getYRot();
-                newPitch = pitch != null ? Mth.clamp(pitch.floatValue(), -90f, 90f) : player.getXRot();
+                newYaw = yaw != null ? yaw.floatValue() : startYaw;
+                newPitch = pitch != null ? Mth.clamp(pitch.floatValue(), -90f, 90f) : startPitch;
             } else {
                 throw new IllegalArgumentException("Provide (yaw/pitch), (x,y,z), or entityId.");
             }
-
-            player.setYRot(newYaw);
-            player.setYHeadRot(newYaw);
-            player.setXRot(newPitch);
-
-            JsonObject res = new JsonObject();
-            float finalYawErr = Math.abs(Mth.wrapDegrees(newYaw - player.getYRot()));
-            res.addProperty("ok", true);
-            res.addProperty("yaw", newYaw);
-            res.addProperty("pitch", newPitch);
-            res.addProperty("final_yaw_err", JsonUtil.round3(finalYawErr));
-            res.addProperty("elapsed_ms", 0L);
-            res.addProperty("stop_reason", "reached");
-            return res;
+            float actualYaw = startYaw;
+            float actualPitch = startPitch;
+            if (durationMs <= 0L) {
+                player.setYRot(newYaw);
+                player.setYHeadRot(newYaw);
+                player.setXRot(newPitch);
+                actualYaw = player.getYRot();
+                actualPitch = player.getXRot();
+            }
+            return new float[]{startYaw, startPitch, newYaw, newPitch, actualYaw, actualPitch};
         });
+        if (durationMs <= 0L) {
+            return buildLookMetrics(initAndTarget[0], initAndTarget[1], initAndTarget[2], initAndTarget[3], initAndTarget[4], initAndTarget[5], System.nanoTime() - t0, null);
+        }
+        float startYaw = initAndTarget[0], startPitch = initAndTarget[1], targetYaw = initAndTarget[2], targetPitch = initAndTarget[3];
+        if (!wait) {
+            Thread.ofVirtual().name("mcmcp-smooth-look").start(() -> runSmoothLook(gen, t0, startYaw, startPitch, targetYaw, targetPitch, durationMs, easing, maxDegPerSec));
+            JsonObject res = buildLookMetrics(startYaw, startPitch, targetYaw, targetPitch, startYaw, startPitch, System.nanoTime() - t0, "scheduled");
+            res.addProperty("started_at_ms", startedAtMs);
+            res.addProperty("expected_duration_ms", durationMs);
+            res.addProperty("target_yaw", JsonUtil.round3(targetYaw));
+            res.addProperty("target_pitch", JsonUtil.round3(targetPitch));
+            res.addProperty("easing", easing);
+            return res;
+        }
+        return runSmoothLook(gen, t0, startYaw, startPitch, targetYaw, targetPitch, durationMs, easing, maxDegPerSec);
+    }
+
+    private JsonObject runSmoothLook(long gen, long t0, float startYaw, float startPitch, float targetYaw, float targetPitch, long durationMs, String easing, Double maxDegPerSec) {
+        float totalDeltaYaw = wrapDegrees(targetYaw - startYaw);
+        float totalDeltaPitch = targetPitch - startPitch;
+        float curYaw = startYaw, curPitch = startPitch;
+        long lastStepNs = t0;
+        boolean cancelled = false, killed = false;
+        while (true) {
+            if (safetyGuard.isKillSwitchActive()) { killed = true; break; }
+            if (lookGeneration.get() != gen) { cancelled = true; break; }
+            long nowNs = System.nanoTime();
+            double t = Math.min(1.0, (nowNs - t0) / (durationMs * 1_000_000.0));
+            double eased = applyEasing(t, easing);
+            float goalYaw = startYaw + (float) (totalDeltaYaw * eased);
+            float goalPitch = Mth.clamp(startPitch + (float) (totalDeltaPitch * eased), -90f, 90f);
+            float stepYaw = goalYaw, stepPitch = goalPitch;
+            if (maxDegPerSec != null && maxDegPerSec > 0.0) {
+                double dtSec = Math.max(0.001, (nowNs - lastStepNs) / 1_000_000_000.0);
+                float maxStep = (float) (maxDegPerSec * dtSec);
+                stepYaw = curYaw + Mth.clamp(wrapDegrees(goalYaw - curYaw), -maxStep, maxStep);
+                stepPitch = Mth.clamp(curPitch + Mth.clamp(goalPitch - curPitch, -maxStep, maxStep), -90f, 90f);
+            }
+            lastStepNs = nowNs;
+            final float applyYaw = stepYaw, applyPitch = stepPitch;
+            float[] applied = dispatcher.call(() -> {
+                LocalPlayer p = requirePlayer(Minecraft.getInstance());
+                p.setYRot(applyYaw);
+                p.setYHeadRot(applyYaw);
+                p.setXRot(applyPitch);
+                return new float[]{p.getYRot(), p.getXRot()};
+            });
+            curYaw = applied[0];
+            curPitch = applied[1];
+            if (t >= 1.0) break;
+            try { Thread.sleep(16L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); cancelled = true; break; }
+        }
+        String reason = resolveLookStopReason(Math.abs(wrapDegrees(targetYaw - curYaw)), Math.abs(targetPitch - curPitch), targetPitch, curPitch, cancelled, killed);
+        return buildLookMetrics(startYaw, startPitch, targetYaw, targetPitch, curYaw, curPitch, System.nanoTime() - t0, reason);
+    }
+
+    public JsonObject controlKey(JsonObject args) {
+        String action = JsonUtil.getString(args, "action", "press");
+        String key = JsonUtil.getString(args, "key", "");
+        int durationTicks = JsonUtil.getInt(args, "durationTicks", 20);
+        boolean wait = QueryHelper.resolveBoolAlias(args, false, "wait");
+        return controlKey(action, key, durationTicks, wait);
     }
 
     public JsonObject controlKey(String action, String keyAlias, int durationTicks) {
+        return controlKey(action, keyAlias, durationTicks, false);
+    }
+
+    public JsonObject controlKey(String action, String keyAlias, int durationTicks, boolean wait) {
         assertAllowed();
+        long t0 = System.nanoTime();
+        long startedAtMs = System.currentTimeMillis();
         long ownerLeaseId = SafetyGuard.getCurrentLeaseId();
         String act = action == null ? "hold" : action.toLowerCase(Locale.ROOT);
         if ("release_all".equals(act)) {
@@ -637,38 +788,65 @@ public final class ActionSimulator {
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
             res.addProperty("action", "release_all");
+            res.addProperty("started_at_ms", startedAtMs);
+            res.addProperty("expected_duration_ms", 0L);
+            res.addProperty("elapsed_ms", roundElapsedMs(System.nanoTime() - t0));
+            res.addProperty("stop_reason", resolveControlKeyStopReason(act, false, null));
             return res;
         }
-
         String mappingName = resolveKeyMappingName(keyAlias);
+        int effectiveTicks = durationTicks;
+        HeldKeyEntry entry = null;
         switch (act) {
             case "hold" -> {
-                int ticks = durationTicks == 0 ? 20 : durationTicks; // < 0 means indefinite
-                VIRTUAL_HELD_KEYS.put(mappingName, new HeldKeyEntry(ticks, ownerLeaseId));
+                effectiveTicks = durationTicks == 0 ? 20 : durationTicks;
+                if (wait && (effectiveTicks <= 0 || effectiveTicks > 600)) {
+                    throw new IllegalArgumentException("wait=true requires durationTicks between 1 and 600 (30s).");
+                }
+                entry = new HeldKeyEntry(effectiveTicks, ownerLeaseId);
+                VIRTUAL_HELD_KEYS.put(mappingName, entry);
             }
             case "tap", "click", "press" -> {
+                effectiveTicks = Math.max(1, Math.min(durationTicks <= 0 ? 2 : durationTicks, 20));
                 ClickEntry clickEntry = VIRTUAL_CLICKS.computeIfAbsent(mappingName, k -> new ClickEntry(0, ownerLeaseId));
                 clickEntry.ownerLeaseId = ownerLeaseId;
                 clickEntry.clicks.incrementAndGet();
-                VIRTUAL_HELD_KEYS.put(mappingName, new HeldKeyEntry(Math.max(1, Math.min(durationTicks <= 0 ? 2 : durationTicks, 20)), ownerLeaseId));
+                entry = new HeldKeyEntry(effectiveTicks, ownerLeaseId);
+                VIRTUAL_HELD_KEYS.put(mappingName, entry);
             }
             case "release" -> {
                 VIRTUAL_HELD_KEYS.remove(mappingName);
                 VIRTUAL_CLICKS.remove(mappingName);
+                effectiveTicks = 0;
             }
             default -> throw new IllegalArgumentException("Unknown key action '" + action + "'. Use: hold, tap, release, release_all");
         }
-
+        String waitOutcome = null;
+        if (wait && entry != null) {
+            long deadlineMs = startedAtMs + (effectiveTicks * 50L) + 2000L;
+            waitOutcome = "timeout";
+            while (true) {
+                safetyGuard.checkLeaseExpiry();
+                if (safetyGuard.isKillSwitchActive()) { waitOutcome = "kill_switch"; break; }
+                HeldKeyEntry cur = VIRTUAL_HELD_KEYS.get(mappingName);
+                if (cur != entry || entry.remainingTicks.get() <= 0) {
+                    waitOutcome = entry.remainingTicks.get() <= 0 ? "completed" : "cancelled";
+                    break;
+                }
+                if (System.currentTimeMillis() >= deadlineMs) { waitOutcome = "timeout"; break; }
+                try { Thread.sleep(20L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); waitOutcome = "cancelled"; break; }
+            }
+        }
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("action", act);
         res.addProperty("keyMapping", mappingName);
-        res.addProperty("durationTicks", durationTicks);
-        res.addProperty("elapsed_ms", 0L);
-        res.addProperty("stop_reason", "reached");
-        if (ownerLeaseId > 0L) {
-            res.addProperty("ownerLeaseId", ownerLeaseId);
-        }
+        res.addProperty("durationTicks", effectiveTicks);
+        res.addProperty("started_at_ms", startedAtMs);
+        res.addProperty("expected_duration_ms", computeExpectedDurationMs(act, effectiveTicks));
+        res.addProperty("elapsed_ms", roundElapsedMs(System.nanoTime() - t0));
+        res.addProperty("stop_reason", resolveControlKeyStopReason(act, wait, waitOutcome));
+        if (ownerLeaseId > 0L) res.addProperty("ownerLeaseId", ownerLeaseId);
         return res;
     }
 

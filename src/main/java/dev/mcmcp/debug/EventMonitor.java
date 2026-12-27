@@ -279,9 +279,13 @@ public final class EventMonitor {
         synchronized (buffer) {
             snap = snapshotLocked();
             totalRec = totalRecorded;
-            long gapSinceId = (watermark != null && watermark.direction() == 'a') ? watermark.id() : sinceId;
-            Long gapEpoch = watermark != null ? Long.valueOf(watermark.epoch()) : expectedEpoch;
-            gap = BufferIntegrity.evaluateGap(snap, gapSinceId, gapEpoch);
+            if (watermark != null && watermark.direction() == 'b') {
+                gap = BufferIntegrity.evaluateBackwardGap(snap, watermark.id(), watermark.epoch());
+            } else {
+                long gapSinceId = (watermark != null && watermark.direction() == 'a') ? watermark.id() : sinceId;
+                Long gapEpoch = watermark != null ? Long.valueOf(watermark.epoch()) : expectedEpoch;
+                gap = BufferIntegrity.evaluateGap(snap, gapSinceId, gapEpoch);
+            }
             snapshot = new ArrayList<>(buffer);
         }
         List<ClientEvent> allMatched = new ArrayList<>();

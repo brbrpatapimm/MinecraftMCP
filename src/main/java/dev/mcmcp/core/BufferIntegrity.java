@@ -42,6 +42,18 @@ public final class BufferIntegrity {
         return GapReport.NONE;
     }
 
+    public static GapReport evaluateBackwardGap(BufferSnapshot snap, long beforeId, long expectedEpoch) {
+        if (snap == null) return GapReport.NONE;
+        if (expectedEpoch != snap.bufferEpoch()) {
+            String reason = expectedEpoch < snap.bufferEpoch() ? "explicit_clear" : "epoch_mismatch";
+            return new GapReport(true, reason, null, null);
+        }
+        if (snap.oldestId() != null && beforeId < snap.oldestId()) {
+            return new GapReport(true, "ring_overflow", beforeId, snap.oldestId() - 1L);
+        }
+        return GapReport.NONE;
+    }
+
     public static void attachMetadata(JsonObject out, BufferSnapshot snap, GapReport gap) {
         if (out == null || snap == null) return;
         out.addProperty("buffered", snap.buffered());

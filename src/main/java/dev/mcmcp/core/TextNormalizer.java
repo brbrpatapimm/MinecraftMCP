@@ -3,6 +3,8 @@ package dev.mcmcp.core;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -18,12 +20,15 @@ import java.util.regex.Pattern;
  * and mathematical alphanumeric symbols into clean lowercase ASCII for reliable matching and token savings.
  */
 public final class TextNormalizer {
+    private static final Logger LOGGER = LoggerFactory.getLogger(TextNormalizer.class);
     private static final Pattern HEX_LEGACY = Pattern.compile("(?i)\u00A7x(?:\u00A7[0-9a-f]){6}");
     private static final Pattern LEGACY_CODE = Pattern.compile("\u00A7.");
     private static final Pattern MULTI_WS = Pattern.compile("\\s{2,}");
 
     private static final Map<Character, Character> SMALL_CAPS_MAP = buildSmallCapsMap();
     private static final Map<Integer, String> CUSTOM_GLYPH_MAP = new ConcurrentHashMap<>();
+    private static volatile String customGlyphSource = "none";
+    private static volatile int customGlyphSkippedCount = 0;
 
     private TextNormalizer() {}
 
@@ -32,21 +37,71 @@ public final class TextNormalizer {
      */
     public static int loadCustomGlyphs(Path path) {
         CUSTOM_GLYPH_MAP.clear();
-        if (path == null || !Files.isRegularFile(path)) return 0;
+        customGlyphSkippedCount = 0;
+        if (path == null) {
+            customGlyphSource = "none";
+            return 0;
+        }
+        if (!Files.isRegularFile(path)) {
+            customGlyphSource = "missing:" + path;
+            return 0;
+        }
         try {
             String raw = Files.readString(path, StandardCharsets.UTF_8);
             JsonElement parsed = JsonParser.parseString(raw);
-            if (!parsed.isJsonObject()) return 0;
+            if (!parsed.isJsonObject()) {
+                customGlyphSource = "invalid:" + path;
+                LOGGER.warn("[MCMCP] Custom glyphs file is not a JSON object: {}", path);
+                return 0;
+            }
             JsonObject obj = parsed.getAsJsonObject();
+            int skipped = 0;
             for (Map.Entry<String, JsonElement> e : obj.entrySet()) {
-                if (e.getKey() == null || e.getKey().isEmpty() || !e.getValue().isJsonPrimitive()) continue;
-                int cp = e.getKey().codePointAt(0);
+                String key = e.getKey();
+                if (key == null || key.isEmpty() || !e.getValue().isJsonPrimitive()) {
+                    skipped++;
+                    continue;
+                }
+                if (key.codePointCount(0, key.length()) > 1) {
+                    skipped++;
+                    continue;
+                }
+                int cp = key.codePointAt(0);
                 CUSTOM_GLYPH_MAP.put(cp, e.getValue().getAsString());
             }
+            customGlyphSkippedCount = skipped;
+            customGlyphSource = path.toString();
+            if (skipped > 0) {
+                LOGGER.warn("[MCMCP] Skipped {} invalid/multi-codepoint entries while loading custom glyphs from {}", skipped, path);
+            }
             return CUSTOM_GLYPH_MAP.size();
-        } catch (Exception ignored) {
+        } catch (Exception ex) {
+            customGlyphSource = "error:" + path;
+            LOGGER.warn("[MCMCP] Failed to load custom glyphs from {}: {}", path, ex.getMessage());
             return 0;
         }
+    }
+
+    public static int getCustomGlyphCount() {
+        return CUSTOM_GLYPH_MAP.size();
+    }
+
+    public static String getCustomGlyphSource() {
+        return customGlyphSource;
+    }
+
+    public static int getCustomGlyphSkippedCount() {
+        return customGlyphSkippedCount;
+    }
+
+    public static JsonObject getCustomGlyphStatus() {
+        JsonObject o = new JsonObject();
+        o.addProperty("count", CUSTOM_GLYPH_MAP.size());
+        o.addProperty("source", customGlyphSource);
+        if (customGlyphSkippedCount > 0) {
+            o.addProperty("skipped", customGlyphSkippedCount);
+        }
+        return o;
     }
 
     private static Map<Character, Character> buildSmallCapsMap() {

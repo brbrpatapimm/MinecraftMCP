@@ -13,6 +13,7 @@ import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.QueryHelper;
 import dev.mcmcp.core.SafetyGuard;
+import dev.mcmcp.core.TextNormalizer;
 import dev.mcmcp.debug.CrashAnalyzer;
 import dev.mcmcp.debug.ErrorFingerprinter;
 import dev.mcmcp.debug.EventMonitor;
@@ -28,6 +29,7 @@ import dev.mcmcp.scan.BlockWatcher;
 import dev.mcmcp.scan.GuiInspector;
 import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import dev.mcmcp.script.ScriptEngineService;
 import net.minecraft.SharedConstants;
@@ -294,7 +296,8 @@ public final class McpToolRegistrar {
                 "get_status",
                 "Get Minecraft Universal MCP server status, version, kill-switch state, active input/movement simulations, and feature flags.",
                 schema(
-                        entry("mod_id", JsonUtil.prop("string", "Optional mod ID substring filter for jar_path/last_modified_ms/sha256_short metadata"))
+                        entry("mod_id", JsonUtil.prop("string", "Optional mod ID substring filter for jar_path/last_modified_ms/sha256_short metadata")),
+                        entry("reload_glyphs", JsonUtil.prop("boolean", "Optional: reload config/mcmcp_glyphs.json before returning status"))
                 ),
                 args -> {
                     JsonObject res = new JsonObject();
@@ -317,6 +320,10 @@ public final class McpToolRegistrar {
                     flags.addProperty("showHudStatus", config.showHudStatus);
                     flags.addProperty("requireAuth", config.requireAuth);
                     res.add("config", flags);
+                    if (QueryHelper.resolveBoolAlias(args, false, "reload_glyphs", "reloadGlyphs")) {
+                        TextNormalizer.loadCustomGlyphs(FabricLoader.getInstance().getConfigDir().resolve("mcmcp_glyphs.json"));
+                    }
+                    res.add("customGlyphs", TextNormalizer.getCustomGlyphStatus());
                     res.add("symbolResolver", symbolResolver.getStats());
 
                     res.add("actionState", actionSimulator.getActiveState());
@@ -740,6 +747,9 @@ public final class McpToolRegistrar {
                         entry("exclude_types", JsonUtil.prop("array", "Optional packet type blacklist")),
                         entry("contains", JsonUtil.prop("string", "Substring filter on packet id/class/fields")),
                         entry("since_ms", JsonUtil.prop("integer", "Filter packets with timestampMs >= since_ms")),
+                        entry("cursor", JsonUtil.prop("string", "Watermark pagination cursor (e<epoch>:<b|a>:<id>) or legacy offset cursor")),
+                        entry("offset", JsonUtil.prop("integer", "Optional explicit offset for pagination")),
+                        entry("bucket_sec", JsonUtil.prop("integer", "Bucket size in seconds (1-60, default: 1) for summary_only rates")),
                         entry("summary_only", JsonUtil.prop("boolean", "Aggregate per-second counts by packet type")),
                         entry("max_items", JsonUtil.prop("integer", "Max items returned (max: 2000)")),
                         entry("fields", JsonUtil.prop("array", "Optional field projection list")),
@@ -936,16 +946,13 @@ public final class McpToolRegistrar {
                         entry("x", JsonUtil.prop("number", "Target world X coordinate to look at")),
                         entry("y", JsonUtil.prop("number", "Target world Y coordinate to look at")),
                         entry("z", JsonUtil.prop("number", "Target world Z coordinate to look at")),
-                        entry("entityId", JsonUtil.prop("integer", "Target entity ID to aim at"))
+                        entry("entityId", JsonUtil.prop("integer", "Target entity ID to aim at")),
+                        entry("duration_ms", JsonUtil.prop("integer", "Optional smooth rotation duration in ms (0 = instant, max 10000)")),
+                        entry("easing", JsonUtil.enumProp("Smooth easing curve (default: cubic_out)", "linear", "cubic_out", "spring")),
+                        entry("max_deg_per_sec", JsonUtil.prop("number", "Optional angular speed cap in degrees/sec for smooth rotation")),
+                        entry("wait", JsonUtil.prop("boolean", "Wait until smooth rotation finishes before returning (default: false)"))
                 ),
-                args -> actionSimulator.lookAt(
-                        getNullableDouble(args, "yaw"),
-                        getNullableDouble(args, "pitch"),
-                        getNullableDouble(args, "x"),
-                        getNullableDouble(args, "y"),
-                        getNullableDouble(args, "z"),
-                        getNullableInt(args, "entityId")
-                ),
+                args -> actionSimulator.lookAt(args),
                 Annotations.WORLD_ACTION
         ));
 
@@ -955,13 +962,10 @@ public final class McpToolRegistrar {
                 schema(
                         entry("action", JsonUtil.enumProp("Key simulation action (default: press)", "press", "hold", "release", "release_all")),
                         entry("key", JsonUtil.prop("string", "Key alias or KeyMapping name: forward | back | left | right | jump | sneak | sprint | attack | use | pick | drop | swap | inventory | chat | hotbar_1..9")),
-                        entry("durationTicks", JsonUtil.prop("integer", "Ticks to hold when action=hold (-1 = hold until released, default: 20)"))
+                        entry("durationTicks", JsonUtil.prop("integer", "Ticks to hold when action=hold (-1 = hold until released, default: 20)")),
+                        entry("wait", JsonUtil.prop("boolean", "Wait until timed hold/press completes, cancels, or kill switch triggers (max 600 ticks)"))
                 ),
-                args -> actionSimulator.controlKey(
-                        JsonUtil.getString(args, "action", "press"),
-                        JsonUtil.getString(args, "key", ""),
-                        JsonUtil.getInt(args, "durationTicks", 20)
-                ),
+                args -> actionSimulator.controlKey(args),
                 Annotations.WORLD_ACTION
         ));
 
