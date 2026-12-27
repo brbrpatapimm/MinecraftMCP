@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.2] - 2026-12-27
+
+### Fixed
+- **Watermark cursor pagination & schema parity (`PacketInspector`, `BufferIntegrity`, `EventMonitor`, `LogCaptureAppender`, `McpToolRegistrar`)**: `PacketInspector.query()` now parses `WatermarkCursor` (`e<epoch>:<b|a>:<id>`) instead of falling back to offset 0, filters records by cursor direction (`'b'`/`'a'`), handles case-insensitive direction filtering, and validates backward gaps via `BufferIntegrity.evaluateBackwardGap()` without false-positive forward gaps (parity applied to `EventMonitor` and `LogCaptureAppender`). Added `cursor`, `offset`, and `bucket_sec` to the `query_packets` schema.
+- **Custom glyph startup wiring & error visibility (`TextNormalizer`, `MinecraftMcpMod`, `McpToolRegistrar`)**: `onInitializeClient()` now loads `mcmcp_glyphs.json` from the Fabric config directory. Added `getCustomGlyphCount()`, `getCustomGlyphSource()`, `getCustomGlyphSkippedCount()`, `getCustomGlyphStatus()`, warning logs on invalid JSON or skipped multi-codepoint keys, `/mcmcp reload-glyphs`, and `reload_glyphs` / `customGlyphs` in `get_status`.
+- **Real `look_at` and `control_key` telemetry (`ActionSimulator`, `McpToolRegistrar`)**: Captured `start_yaw`/`start_pitch` and `System.nanoTime()` before applying rotation so `delta_yaw`, `delta_pitch`, `final_yaw_err`, `final_pitch_err`, `elapsed_ms`, and `stop_reason` (`reached`/`clamped`/`partial`/`cancelled`/`kill_switch`) reflect actual state. Async `control_key` `hold`/`tap` now reports `stop_reason: "scheduled"` with `started_at_ms` and `expected_duration_ms`, while `release`/`release_all` report `released`/`cancelled`.
+
+### Added
+- **Bucketed `summary_only` packet metrics & glob filtering (`PacketInspector`)**: Added `approxBytes` estimation per `PacketRecord`, non-regex wildcard `*` glob matching (`matchesGlob`) for `types` and `exclude_types` (keeping substring compatibility), and `bucket_sec` (1–60s) aggregation returning `avg_per_sec`, `peak_per_sec`, `p95_per_sec`, `approx_bytes_total`, `approx_bytes_per_sec`, and top `sample_buckets`.
+- **Smooth `look_at` & blocking `control_key` options (`ActionSimulator`, `McpToolRegistrar`)**: Added `duration_ms`, `easing` (`linear`/`cubic_out`/`spring`), `max_deg_per_sec`, and `wait` to `look_at`, plus `wait` (1–600 ticks) to `control_key` returning `completed`/`cancelled`/`kill_switch`/`timeout`.
+- **Regression tests (`UpgradeV172Test`)**: Added 5 deterministic unit tests covering watermark pagination/gap parity, bucketed `summary_only` + glob filtering, custom glyph status/reload edge cases, pure `look_at`/`control_key` metric helpers, and schema parity (`53/53` total tests passing).
+
 ## [1.7.1] - 2026-12-27
 
 ### Fixed
